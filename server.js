@@ -41,11 +41,20 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, kind TEXT, ran_at TEXT DEFAULT CURRENT_TIMESTAMP, added INTEGER, updated INTEGER, skipped INTEGER, summary TEXT);
 `);
 
+// migrations
+const bidCols = db.prepare('PRAGMA table_info(bids)').all().map(c => c.name);
+if (!bidCols.includes('origin')) {
+  db.exec(`ALTER TABLE bids ADD COLUMN origin TEXT`);
+  db.exec(`UPDATE bids SET origin = CASE WHEN kind = 'GC invite' OR source LIKE '%mail%' OR source LIKE '%invite%' THEN 'Email' ELSE 'Online' END`);
+}
+const ORIGINS = ['Email', 'Online'];
+const guessOrigin = b => /e-?mail|gmail|inbox|invite/i.test(`${b.source || ''}`) ? 'Email' : 'Online';
+
 const norm = s => String(s || '').toLowerCase().replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').trim();
 const bidKey = b => (b.solicitation_id ? norm(b.solicitation_id) + '|' : '') + norm(b.title).slice(0, 80) + '|' + norm(b.agency).slice(0, 40);
 const coKey = c => norm(c.name).replace(/\b(inc|llc|corp|corporation|co|company|the|group|services|management|mgmt|realty|real estate)\b/g, '').replace(/\s+/g, ' ').trim() || norm(c.name);
 
-const BID_FIELDS = ['title','agency','solicitation_id','location','trades','due_date','due_time','est_value','prevailing_wage','set_aside','summary','url','source','kind','fit','status','notes','found_date'];
+const BID_FIELDS = ['origin','title','agency','solicitation_id','location','trades','due_date','due_time','est_value','prevailing_wage','set_aside','summary','url','source','kind','fit','status','notes','found_date'];
 const CO_FIELDS = ['name','region','portfolio','website','phone','email','address','vendor_page','contact_name','contact_title','building_types','why_fit','sources','status','priority','notes','last_contacted','next_follow_up','found_date'];
 const SUB_APPLICANT_FIELDS = ['company','contact_name','email','phone','website','trades','service_area','crew_size','years_in_business','gl_answer','wc_answer','licensed_answer','references_answer','language','applicant_message','submitted_on'];
 const SUB_FIELDS = [...SUB_APPLICANT_FIELDS, 'source','status','rating','gl_coi_expires','wc_coi_expires','w9_on_file','agreement_signed','invited_on','next_follow_up','notes','found_date'];
@@ -60,10 +69,13 @@ function insertBid(b) {
   const row = {}; BID_FIELDS.forEach(f => row[f] = clean(b[f]));
   if (!row.title) return 'skipped';
   if (!BID_STATUSES.includes(row.status)) row.status = 'New';
+  if (!ORIGINS.includes(row.origin)) row.origin = guessOrigin(row);
   row.found_date = row.found_date || new Date().toISOString().slice(0, 10);
   const key = bidKey(row);
-  const existing = db.prepare('SELECT id, status FROM bids WHERE dedupe_key = ?').get(key);
+  const existing = db.prepare('SELECT id, status, origin FROM bids WHERE dedupe_key = ?').get(key);
   if (existing) {
+    // a bid we found online that later arrives as an email invite moves to the email list
+    if (row.origin === 'Email' && existing.origin !== 'Email') db.prepare(`UPDATE bids SET origin = 'Email' WHERE id = ?`).run(existing.id);
     // refresh public facts only; never overwrite the office's status or notes
     db.prepare(`UPDATE bids SET due_date = COALESCE(NULLIF(?, ''), due_date), due_time = COALESCE(NULLIF(?, ''), due_time),
       url = COALESCE(NULLIF(url, ''), ?), est_value = COALESCE(NULLIF(est_value, ''), ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
@@ -239,6 +251,7 @@ app.patch('/api/bids/:id', requireAuth, (req, res) => {
   const sets = [], vals = [];
   for (const f of BID_FIELDS) if (f in req.body) {
     if (f === 'status' && !BID_STATUSES.includes(req.body[f])) continue;
+    if (f === 'origin' && !ORIGINS.includes(req.body[f])) continue;
     sets.push(`${f} = ?`); vals.push(clean(req.body[f]));
   }
   if (!sets.length) return res.status(400).json({ error: 'Nothing to change.' });
@@ -344,7 +357,7 @@ app.get('/api/ingest/known', (req, res) => {
   const tok = (req.headers.authorization || '').replace(/^Bearer /, '');
   if (!INGEST_TOKEN || tok !== INGEST_TOKEN) return res.status(401).json({ error: 'unauthorized' });
   res.json({
-    bids: db.prepare('SELECT title, agency, solicitation_id, due_date, status FROM bids').all(),
+    bids: db.prepare('SELECT title, agency, solicitation_id, due_date, status, origin FROM bids').all(),
     companies: db.prepare('SELECT name FROM companies').all().map(r => r.name),
     subs: db.prepare('SELECT company, email, status, submitted_on FROM subs').all(),
   });

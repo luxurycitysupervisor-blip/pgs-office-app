@@ -52,7 +52,7 @@
   function render() {
     document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('active', b.dataset.view === state.view));
     const tb = document.querySelector('[data-view=todo] .badge'); if (tb) { const n = openTasks().length; tb.textContent = n; tb.hidden = !n; }
-    ({ overview: renderOverview, todo: renderTodo, bids: renderBids, companies: renderCompanies, subs: renderSubs, runs: renderRuns, settings: renderSettings })[state.view]();
+    ({ overview: renderOverview, todo: renderTodo, bidsEmail: () => renderBids('Email'), bidsOnline: () => renderBids('Online'), companies: renderCompanies, subs: renderSubs, runs: renderRuns, settings: renderSettings })[state.view]();
   }
 
   const fitPill = f => f ? `<span class="pill ${esc(String(f).toLowerCase())}">${esc(f)}</span>` : '';
@@ -80,7 +80,8 @@
       <h2 class="page">Overview</h2>
       <p class="sub">${lastRun ? `Last update: ${esc(lastRun.kind)}, ${esc(new Date(lastRun.ran_at.replace(' ', 'T') + 'Z').toLocaleString('en-US', { timeZone: 'America/New_York', dateStyle: 'medium', timeStyle: 'short' }))}` : 'No searches run yet.'}</p>
       <div class="kpis">
-        <div class="kpi"><div class="label">Open bids to review</div><div class="value">${open.length}</div><div class="hint">New, reviewing or bidding</div></div>
+        <div class="kpi"><div class="label">Email invites open</div><div class="value">${open.filter(b => b.origin === 'Email').length}</div><div class="hint">Sent to PGS directly</div></div>
+        <div class="kpi"><div class="label">Found online to review</div><div class="value">${open.filter(b => b.origin === 'Online').length}</div><div class="hint">From bid sites</div></div>
         <div class="kpi"><div class="label">Due in next 14 days</div><div class="value">${dueSoon.length}</div><div class="hint">Not yet submitted</div></div>
         <div class="kpi"><div class="label">Submitted, waiting</div><div class="value">${submitted.length}</div><div class="hint">${fmtMoney(subVal)} in proposals</div></div>
         <div class="kpi"><div class="label">Managers to contact</div><div class="value">${toContact.length}</div><div class="hint">${followUps.length} follow-ups due</div></div>
@@ -90,7 +91,7 @@
         <div class="tasks">${openTasks().slice(0, 6).map(t => taskRow(t, true)).join('') || '<div class="empty">All caught up.</div>'}</div></div>
       <div class="grid2">
         <div class="card"><h3>Bids due soon</h3><div class="list">${dueSoon.map(b => `
-          <div class="item" data-bid="${b.id}"><div><div class="t">${esc(b.title)}</div><div class="m">${esc(b.agency)} · ${esc(b.status)}</div></div><div>${duePill(b)}</div></div>`).join('') || '<div class="empty">Nothing due in the next 14 days.</div>'}</div></div>
+          <div class="item" data-bid="${b.id}"><div><div class="t">${esc(b.title)}</div><div class="m">${b.origin === 'Email' ? 'Email invite' : 'Found online'} · ${esc(b.agency)} · ${esc(b.status)}</div></div><div>${duePill(b)}</div></div>`).join('') || '<div class="empty">Nothing due in the next 14 days.</div>'}</div></div>
         <div class="card"><h3>New this week</h3><div class="list">${newBids.slice(0, 8).map(b => `
           <div class="item" data-bid="${b.id}"><div><div class="t">${esc(b.title)}</div><div class="m">${esc(b.agency)} · ${esc(b.location)}</div></div><div>${fitPill(b.fit)}</div></div>`).join('') || '<div class="empty">No new bids this week.</div>'}</div></div>
         <div class="card"><h3>Waiting on customers</h3><div class="list">${submitted.map(b => `
@@ -109,9 +110,10 @@
   }
 
   // ---------- Bids
-  function filteredBids() {
+  function filteredBids(origin) {
     const f = state.bidFilter, q = f.q.toLowerCase();
     return state.bids.filter(b => {
+      if (origin && b.origin !== origin) return false;
       if (f.status === 'active' && CLOSED_BID.includes(b.status)) return false;
       if (f.status && f.status !== 'active' && f.status !== 'all' && b.status !== f.status) return false;
       if (f.fit && b.fit !== f.fit) return false;
@@ -121,12 +123,15 @@
       return true;
     });
   }
-  function renderBids() {
+  function renderBids(origin) {
     const f = state.bidFilter;
-    const kinds = [...new Set(state.bids.map(b => b.kind).filter(Boolean))];
+    const mine = state.bids.filter(b => b.origin === origin);
+    const kinds = [...new Set(mine.map(b => b.kind).filter(Boolean))];
+    if (f.kind && !kinds.includes(f.kind)) f.kind = '';
+    const isEmail = origin === 'Email';
     $('#main').innerHTML = `
-      <h2 class="page">Bids</h2>
-      <p class="sub">Public bids and GC invites matched to PGS trades. Open a row to see the scope, notes and source link.</p>
+      <h2 class="page">${isEmail ? 'Email invites' : 'Bids found online'}</h2>
+      <p class="sub">${isEmail ? 'Bid invitations that came straight to PGS by email from GCs and customers. The morning check adds new ones from the inbox.' : 'Public bids, GC subcontractor requests and prequalifications the daily search finds on bid sites. Check each listing on the official site before bidding.'}</p>
       <div class="toolbar">
         <input type="search" id="bq" placeholder="Search title, agency, location" value="${esc(f.q)}" aria-label="Search bids">
         <select id="bstatus" aria-label="Status">
@@ -143,8 +148,8 @@
       <div class="table-wrap"><table><thead><tr><th>Due</th><th>Opportunity</th><th>Location</th><th>Value</th><th>Fit</th><th>Status</th></tr></thead><tbody id="btbody"></tbody></table></div>`;
     $('#bstatus').value = f.status; $('#bfit').value = f.fit; $('#bkind').value = f.kind;
     const draw = () => {
-      const rows = filteredBids();
-      $('#bcount').textContent = `${rows.length} of ${state.bids.length}`;
+      const rows = filteredBids(origin);
+      $('#bcount').textContent = `${rows.length} of ${mine.length}`;
       $('#btbody').innerHTML = rows.map(b => `
         <tr data-id="${b.id}">
           <td>${duePill(b)}${b.due_time ? `<div class="m">${esc(b.due_time)}</div>` : ''}</td>
@@ -163,7 +168,7 @@
     $('#bfit').addEventListener('change', e => { f.fit = e.target.value; draw(); });
     $('#bkind').addEventListener('change', e => { f.kind = e.target.value; draw(); });
     $('#bpast').addEventListener('change', e => { f.hidePast = e.target.checked; draw(); });
-    $('#addBid').addEventListener('click', () => openBid(null));
+    $('#addBid').addEventListener('click', () => openBid(null, origin));
     draw();
   }
   async function saveBid(id, patch) {
@@ -171,8 +176,8 @@
     const i = state.bids.findIndex(b => b.id === id); if (i >= 0) state.bids[i] = updated;
     state.tasks = await api('/api/tasks');
   }
-  function openBid(id) {
-    const b = id ? state.bids.find(x => x.id === id) : { status: 'New', fit: 'Medium', kind: 'GC invite' };
+  function openBid(id, origin = 'Email') {
+    const b = id ? state.bids.find(x => x.id === id) : { status: 'New', fit: 'Medium', kind: origin === 'Email' ? 'GC invite' : 'Public bid', origin };
     const field = (k, label, type = 'text', full = false) => `<label class="${full ? 'full' : ''}">${label}${type === 'textarea' ? `<textarea name="${k}">${esc(b[k])}</textarea>` : `<input type="${type}" name="${k}" value="${esc(b[k])}">`}</label>`;
     const sel = (k, label, opts) => `<label>${label}<select name="${k}">${opts.map(o => `<option ${o === b[k] ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select></label>`;
     const link = safeUrl(b.url);
@@ -195,6 +200,7 @@
         ${field('est_value', 'Value')}${sel('fit', 'Fit', ['High', 'Medium', 'Low'])}
         ${sel('status', 'Status', state.meta.bidStatuses)}${sel('kind', 'Type', ['Public bid', 'GC sub request', 'GC invite', 'Prequalification'])}
         ${sel('prevailing_wage', 'Prevailing wage', ['unknown', 'yes', 'no'])}${field('url', 'Listing link', 'url')}
+        <label>Came in by<select name="origin"><option value="Email" ${b.origin === 'Email' ? 'selected' : ''}>Email invite</option><option value="Online" ${b.origin === 'Online' ? 'selected' : ''}>Found online</option></select></label>
         ${id ? '' : field('summary', 'Scope', 'textarea', true)}
         ${field('notes', 'Office notes', 'textarea', true)}
         <div class="actions"><button type="button" class="btn ghost" id="bidCancel">Cancel</button><button class="btn primary">Save</button></div>
