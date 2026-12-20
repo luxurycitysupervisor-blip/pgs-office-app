@@ -1,0 +1,319 @@
+(() => {
+  const $ = (s, el = document) => el.querySelector(s);
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const safeUrl = u => /^https?:\/\//i.test(String(u || '')) ? u : '';
+  const state = { bids: [], companies: [], runs: [], meta: { bidStatuses: [], companyStatuses: [] }, view: 'overview',
+    bidFilter: { q: '', status: 'active', fit: '', kind: '', hidePast: true }, coFilter: { q: '', region: '', status: '', priority: '' } };
+
+  const todayNY = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date());
+  const daysUntil = d => { if (!d) return null; const a = new Date(todayNY() + 'T00:00:00'), b = new Date(d + 'T00:00:00'); return Math.round((b - a) / 864e5); };
+  const fmtDate = d => { if (!d) return ''; const x = new Date(d + 'T00:00:00'); return isNaN(x) ? d : x.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }); };
+  const money = s => { const m = String(s || '').replace(/,/g, '').match(/\$?\s*([\d.]+)\s*(m|million|k)?/i); if (!m) return 0; let v = parseFloat(m[1]); if (/m/i.test(m[2] || '')) v *= 1e6; else if (/k/i.test(m[2] || '')) v *= 1e3; return v; };
+  const fmtMoney = v => '$' + Math.round(v).toLocaleString('en-US');
+  const ACTIVE_BID = ['New', 'Reviewing', 'Bidding'];
+  const CLOSED_BID = ['Won', 'Lost', 'Pass'];
+
+  async function api(path, opts = {}) {
+    const r = await fetch(path, { credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined });
+    if (r.status === 401 && path !== '/api/login') { showLogin(); throw new Error('Please log in.'); }
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || 'Something went wrong.');
+    return data;
+  }
+  function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden'); clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.add('hidden'), 2400); }
+
+  function showLogin() { $('#app').classList.add('hidden'); $('#login').classList.remove('hidden'); }
+  async function boot() {
+    try { await api('/api/me'); } catch { return showLogin(); }
+    $('#login').classList.add('hidden'); $('#app').classList.remove('hidden');
+    await loadAll(); render();
+  }
+  async function loadAll() {
+    const [bids, companies, runs, meta] = await Promise.all([api('/api/bids'), api('/api/companies'), api('/api/runs'), api('/api/meta')]);
+    Object.assign(state, { bids, companies, runs, meta });
+  }
+
+  $('#loginForm').addEventListener('submit', async e => {
+    e.preventDefault(); $('#loginErr').textContent = '';
+    const f = new FormData(e.target);
+    try { await api('/api/login', { method: 'POST', body: { email: f.get('email'), password: f.get('password') } }); e.target.password.value = ''; boot(); }
+    catch (err) { $('#loginErr').textContent = err.message; }
+  });
+  $('#logout').addEventListener('click', async () => { await api('/api/logout', { method: 'POST' }).catch(() => {}); showLogin(); });
+  document.querySelectorAll('.tabs button').forEach(b => b.addEventListener('click', () => { state.view = b.dataset.view; render(); }));
+  $('#drawerClose').addEventListener('click', closeDrawer);
+  $('#drawer').addEventListener('click', e => { if (e.target.id === 'drawer') closeDrawer(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
+  function closeDrawer() { $('#drawer').classList.add('hidden'); }
+  function openDrawer(title, html) { $('#drawerTitle').textContent = title; $('#drawerBody').innerHTML = html; $('#drawer').classList.remove('hidden'); }
+
+  function render() {
+    document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('active', b.dataset.view === state.view));
+    ({ overview: renderOverview, bids: renderBids, companies: renderCompanies, runs: renderRuns, settings: renderSettings })[state.view]();
+  }
+
+  const fitPill = f => f ? `<span class="pill ${esc(String(f).toLowerCase())}">${esc(f)}</span>` : '';
+  function duePill(b) {
+    const d = daysUntil(b.due_date);
+    if (d === null) return '<span class="m">No date</span>';
+    if (d < 0) return `<span class="pill past">${esc(fmtDate(b.due_date))}</span>`;
+    return d <= 7 ? `<span class="pill soon">${esc(fmtDate(b.due_date))} · ${d === 0 ? 'today' : d + 'd'}</span>` : `<span class="num">${esc(fmtDate(b.due_date))}</span>`;
+  }
+
+  // ---------- Overview
+  function renderOverview() {
+    const open = state.bids.filter(b => ACTIVE_BID.includes(b.status) && !(daysUntil(b.due_date) < 0));
+    const dueSoon = open.filter(b => { const d = daysUntil(b.due_date); return d !== null && d >= 0 && d <= 14; }).sort((a, b) => a.due_date.localeCompare(b.due_date));
+    const submitted = state.bids.filter(b => b.status === 'Submitted');
+    const subVal = submitted.reduce((s, b) => s + money(b.est_value), 0);
+    const toContact = state.companies.filter(c => ['New', 'To contact'].includes(c.status));
+    const followUps = state.companies.filter(c => c.next_follow_up && daysUntil(c.next_follow_up) <= 0 && !['Approved vendor', 'Not interested'].includes(c.status));
+    const weekAgo = new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 10);
+    const newBids = state.bids.filter(b => b.status === 'New' && b.found_date >= weekAgo && !(daysUntil(b.due_date) < 0));
+    const lastRun = state.runs[0];
+    $('#main').innerHTML = `
+      <h2 class="page">Overview</h2>
+      <p class="sub">${lastRun ? `Last update: ${esc(lastRun.kind)}, ${esc(new Date(lastRun.ran_at.replace(' ', 'T') + 'Z').toLocaleString('en-US', { timeZone: 'America/New_York', dateStyle: 'medium', timeStyle: 'short' }))}` : 'No searches run yet.'}</p>
+      <div class="kpis">
+        <div class="kpi"><div class="label">Open bids to review</div><div class="value">${open.length}</div><div class="hint">New, reviewing or bidding</div></div>
+        <div class="kpi"><div class="label">Due in next 14 days</div><div class="value">${dueSoon.length}</div><div class="hint">Not yet submitted</div></div>
+        <div class="kpi"><div class="label">Submitted, waiting</div><div class="value">${submitted.length}</div><div class="hint">${fmtMoney(subVal)} in proposals</div></div>
+        <div class="kpi"><div class="label">Managers to contact</div><div class="value">${toContact.length}</div><div class="hint">${followUps.length} follow-ups due</div></div>
+      </div>
+      <div class="grid2">
+        <div class="card"><h3>Bids due soon</h3><div class="list">${dueSoon.map(b => `
+          <div class="item" data-bid="${b.id}"><div><div class="t">${esc(b.title)}</div><div class="m">${esc(b.agency)} · ${esc(b.status)}</div></div><div>${duePill(b)}</div></div>`).join('') || '<div class="empty">Nothing due in the next 14 days.</div>'}</div></div>
+        <div class="card"><h3>New this week</h3><div class="list">${newBids.slice(0, 8).map(b => `
+          <div class="item" data-bid="${b.id}"><div><div class="t">${esc(b.title)}</div><div class="m">${esc(b.agency)} · ${esc(b.location)}</div></div><div>${fitPill(b.fit)}</div></div>`).join('') || '<div class="empty">No new bids this week.</div>'}</div></div>
+        <div class="card"><h3>Waiting on customers</h3><div class="list">${submitted.map(b => `
+          <div class="item" data-bid="${b.id}"><div><div class="t">${esc(b.title)}</div><div class="m">${esc(b.agency)}</div></div><div class="num">${esc(b.est_value)}</div></div>`).join('') || '<div class="empty">No proposals waiting.</div>'}</div></div>
+        <div class="card"><h3>Management follow-ups</h3><div class="list">${(followUps.length ? followUps : toContact.filter(c => c.priority === 'High').slice(0, 6)).map(c => `
+          <div class="item" data-co="${c.id}"><div><div class="t">${esc(c.name)}</div><div class="m">${esc(c.region)} · ${esc(c.portfolio)}</div></div><div class="m">${c.next_follow_up ? esc(fmtDate(c.next_follow_up)) : esc(c.status)}</div></div>`).join('') || '<div class="empty">No follow-ups due.</div>'}</div>
+          ${followUps.length ? '' : '<p class="m" style="margin:8px 0 0">No follow-ups due yet. Showing high-priority firms to contact first.</p>'}</div>
+      </div>`;
+    $('#main').querySelectorAll('[data-bid]').forEach(el => el.addEventListener('click', () => openBid(+el.dataset.bid)));
+    $('#main').querySelectorAll('[data-co]').forEach(el => el.addEventListener('click', () => openCompany(+el.dataset.co)));
+  }
+
+  // ---------- Bids
+  function filteredBids() {
+    const f = state.bidFilter, q = f.q.toLowerCase();
+    return state.bids.filter(b => {
+      if (f.status === 'active' && CLOSED_BID.includes(b.status)) return false;
+      if (f.status && f.status !== 'active' && f.status !== 'all' && b.status !== f.status) return false;
+      if (f.fit && b.fit !== f.fit) return false;
+      if (f.kind && b.kind !== f.kind) return false;
+      if (f.hidePast && daysUntil(b.due_date) < 0 && ACTIVE_BID.includes(b.status)) return false;
+      if (q && !`${b.title} ${b.agency} ${b.location} ${b.trades} ${b.notes} ${b.solicitation_id}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }
+  function renderBids() {
+    const f = state.bidFilter;
+    const kinds = [...new Set(state.bids.map(b => b.kind).filter(Boolean))];
+    $('#main').innerHTML = `
+      <h2 class="page">Bids</h2>
+      <p class="sub">Public bids and GC invites matched to PGS trades. Open a row to see the scope, notes and source link.</p>
+      <div class="toolbar">
+        <input type="search" id="bq" placeholder="Search title, agency, location" value="${esc(f.q)}" aria-label="Search bids">
+        <select id="bstatus" aria-label="Status">
+          <option value="active">Active (hide won/lost/pass)</option><option value="all">All statuses</option>
+          ${state.meta.bidStatuses.map(s => `<option>${esc(s)}</option>`).join('')}
+        </select>
+        <select id="bfit" aria-label="Fit"><option value="">Any fit</option><option>High</option><option>Medium</option><option>Low</option></select>
+        <select id="bkind" aria-label="Type"><option value="">Any type</option>${kinds.map(k => `<option>${esc(k)}</option>`).join('')}</select>
+        <label class="m" style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="bpast" style="width:auto" ${f.hidePast ? 'checked' : ''}> Hide past due</label>
+        <span class="spacer"></span><span class="count" id="bcount"></span>
+        <a class="btn small" href="/api/export/bids.csv">Export CSV</a>
+        <button class="btn primary small" id="addBid">Add bid</button>
+      </div>
+      <div class="table-wrap"><table><thead><tr><th>Due</th><th>Opportunity</th><th>Location</th><th>Value</th><th>Fit</th><th>Status</th></tr></thead><tbody id="btbody"></tbody></table></div>`;
+    $('#bstatus').value = f.status; $('#bfit').value = f.fit; $('#bkind').value = f.kind;
+    const draw = () => {
+      const rows = filteredBids();
+      $('#bcount').textContent = `${rows.length} of ${state.bids.length}`;
+      $('#btbody').innerHTML = rows.map(b => `
+        <tr data-id="${b.id}">
+          <td>${duePill(b)}${b.due_time ? `<div class="m">${esc(b.due_time)}</div>` : ''}</td>
+          <td><div class="t">${esc(b.title)}</div><div class="m">${esc(b.agency)}${b.kind ? ' · ' + esc(b.kind) : ''}${b.prevailing_wage === 'yes' ? ' · <span class="pill pw">Prevailing wage</span>' : ''}</div></td>
+          <td class="m">${esc(b.location)}</td>
+          <td class="num">${esc(b.est_value) || '<span class="m">—</span>'}</td>
+          <td>${fitPill(b.fit)}</td>
+          <td><select data-status="${b.id}" aria-label="Status">${state.meta.bidStatuses.map(s => `<option ${s === b.status ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select></td>
+        </tr>`).join('') || `<tr><td colspan="6" class="empty">No bids match these filters.</td></tr>`;
+      $('#btbody').querySelectorAll('tr[data-id]').forEach(tr => tr.addEventListener('click', e => { if (e.target.tagName !== 'SELECT') openBid(+tr.dataset.id); }));
+      $('#btbody').querySelectorAll('select[data-status]').forEach(s => s.addEventListener('change', async () => {
+        await saveBid(+s.dataset.status, { status: s.value }); toast('Status saved'); }));
+    };
+    $('#bq').addEventListener('input', e => { f.q = e.target.value; draw(); });
+    $('#bstatus').addEventListener('change', e => { f.status = e.target.value; draw(); });
+    $('#bfit').addEventListener('change', e => { f.fit = e.target.value; draw(); });
+    $('#bkind').addEventListener('change', e => { f.kind = e.target.value; draw(); });
+    $('#bpast').addEventListener('change', e => { f.hidePast = e.target.checked; draw(); });
+    $('#addBid').addEventListener('click', () => openBid(null));
+    draw();
+  }
+  async function saveBid(id, patch) {
+    const updated = await api(`/api/bids/${id}`, { method: 'PATCH', body: patch });
+    const i = state.bids.findIndex(b => b.id === id); if (i >= 0) state.bids[i] = updated;
+  }
+  function openBid(id) {
+    const b = id ? state.bids.find(x => x.id === id) : { status: 'New', fit: 'Medium', kind: 'GC invite' };
+    const field = (k, label, type = 'text', full = false) => `<label class="${full ? 'full' : ''}">${label}${type === 'textarea' ? `<textarea name="${k}">${esc(b[k])}</textarea>` : `<input type="${type}" name="${k}" value="${esc(b[k])}">`}</label>`;
+    const sel = (k, label, opts) => `<label>${label}<select name="${k}">${opts.map(o => `<option ${o === b[k] ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select></label>`;
+    const link = safeUrl(b.url);
+    openDrawer(id ? b.title : 'Add a bid', `
+      ${id ? `<dl class="facts">
+        <dt>Agency / GC</dt><dd>${esc(b.agency)}</dd>
+        <dt>Due</dt><dd>${esc(fmtDate(b.due_date)) || '—'} ${esc(b.due_time)}</dd>
+        <dt>Scope</dt><dd>${esc(b.summary)}</dd>
+        <dt>Trades</dt><dd>${esc(b.trades) || '—'}</dd>
+        <dt>Set-aside</dt><dd>${esc(b.set_aside) || '—'}</dd>
+        <dt>Prevailing wage</dt><dd>${esc(b.prevailing_wage) || 'unknown'}</dd>
+        <dt>Found</dt><dd>${esc(fmtDate(b.found_date))} · ${esc(b.source)}</dd>
+        <dt>Source</dt><dd>${link ? `<a href="${esc(link)}" target="_blank" rel="noopener">Open listing</a>` : '—'}</dd>
+      </dl>` : ''}
+      <form class="form" id="bidForm">
+        ${field('title', 'Title', 'text', true)}
+        ${field('agency', 'Agency or GC')}${field('solicitation_id', 'Solicitation #')}
+        ${field('location', 'Location')}${field('trades', 'Trades')}
+        ${field('due_date', 'Due date', 'date')}${field('due_time', 'Due time')}
+        ${field('est_value', 'Value')}${sel('fit', 'Fit', ['High', 'Medium', 'Low'])}
+        ${sel('status', 'Status', state.meta.bidStatuses)}${sel('kind', 'Type', ['Public bid', 'GC sub request', 'GC invite', 'Prequalification'])}
+        ${sel('prevailing_wage', 'Prevailing wage', ['unknown', 'yes', 'no'])}${field('url', 'Listing link', 'url')}
+        ${id ? '' : field('summary', 'Scope', 'textarea', true)}
+        ${field('notes', 'Office notes', 'textarea', true)}
+        <div class="actions"><button type="button" class="btn ghost" id="bidCancel">Cancel</button><button class="btn primary">Save</button></div>
+      </form>`);
+    $('#bidCancel').addEventListener('click', closeDrawer);
+    $('#bidForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      const body = Object.fromEntries(new FormData(e.target));
+      try {
+        if (id) await saveBid(id, body); else { const r = await api('/api/bids', { method: 'POST', body }); if (r.result !== 'added') toast('That bid is already on the list'); state.bids = await api('/api/bids'); }
+        closeDrawer(); toast('Saved'); render();
+      } catch (err) { toast(err.message); }
+    });
+  }
+
+  // ---------- Companies
+  function filteredCos() {
+    const f = state.coFilter, q = f.q.toLowerCase();
+    return state.companies.filter(c => (!f.region || c.region === f.region) && (!f.status || c.status === f.status) && (!f.priority || c.priority === f.priority)
+      && (!q || `${c.name} ${c.portfolio} ${c.contact_name} ${c.notes} ${c.building_types}`.toLowerCase().includes(q)));
+  }
+  function renderCompanies() {
+    const f = state.coFilter;
+    $('#main').innerHTML = `
+      <h2 class="page">Management companies</h2>
+      <p class="sub">Property managers in NYC and Westchester to approach for maintenance, turnover and repair work. Track every contact here.</p>
+      <div class="toolbar">
+        <input type="search" id="cq" placeholder="Search name, contact, notes" value="${esc(f.q)}" aria-label="Search companies">
+        <select id="cregion" aria-label="Region"><option value="">All regions</option><option>NYC</option><option>Westchester</option></select>
+        <select id="cstatus" aria-label="Status"><option value="">All statuses</option>${state.meta.companyStatuses.map(s => `<option>${esc(s)}</option>`).join('')}</select>
+        <select id="cprio" aria-label="Priority"><option value="">Any priority</option><option>High</option><option>Medium</option><option>Low</option></select>
+        <span class="spacer"></span><span class="count" id="ccount"></span>
+        <a class="btn small" href="/api/export/companies.csv">Export CSV</a>
+        <button class="btn primary small" id="addCo">Add company</button>
+      </div>
+      <div class="table-wrap"><table class="cos"><thead><tr><th>Company</th><th>Region</th><th>Phone</th><th>Email / vendor page</th><th>Priority</th><th>Status</th><th>Follow up</th></tr></thead><tbody id="ctbody"></tbody></table></div>`;
+    $('#cregion').value = f.region; $('#cstatus').value = f.status; $('#cprio').value = f.priority;
+    const draw = () => {
+      const rows = filteredCos();
+      $('#ccount').textContent = `${rows.length} of ${state.companies.length}`;
+      $('#ctbody').innerHTML = rows.map(c => {
+        const vp = safeUrl(c.vendor_page);
+        return `<tr data-id="${c.id}">
+          <td><div class="t">${esc(c.name)}</div><div class="m">${esc(c.portfolio)}</div></td>
+          <td class="m">${esc(c.region)}</td>
+          <td class="num">${esc(c.phone)}</td>
+          <td class="m">${esc(c.email)}${c.email && vp ? '<br>' : ''}${vp ? `<a href="${esc(vp)}" target="_blank" rel="noopener">Vendor page</a>` : ''}${!c.email && !vp ? '—' : ''}</td>
+          <td>${fitPill(c.priority)}</td>
+          <td><select data-status="${c.id}" aria-label="Status">${state.meta.companyStatuses.map(s => `<option ${s === c.status ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select></td>
+          <td class="num">${c.next_follow_up ? esc(fmtDate(c.next_follow_up)) : '<span class="m">—</span>'}</td></tr>`;
+      }).join('') || `<tr><td colspan="7" class="empty">No companies match these filters.</td></tr>`;
+      $('#ctbody').querySelectorAll('tr[data-id]').forEach(tr => tr.addEventListener('click', e => { if (!['SELECT', 'A'].includes(e.target.tagName)) openCompany(+tr.dataset.id); }));
+      $('#ctbody').querySelectorAll('select[data-status]').forEach(s => s.addEventListener('change', async () => {
+        const patch = { status: s.value }; if (s.value === 'Contacted') patch.last_contacted = todayNY();
+        await saveCo(+s.dataset.status, patch); toast('Status saved'); }));
+    };
+    $('#cq').addEventListener('input', e => { f.q = e.target.value; draw(); });
+    $('#cregion').addEventListener('change', e => { f.region = e.target.value; draw(); });
+    $('#cstatus').addEventListener('change', e => { f.status = e.target.value; draw(); });
+    $('#cprio').addEventListener('change', e => { f.priority = e.target.value; draw(); });
+    $('#addCo').addEventListener('click', () => openCompany(null));
+    draw();
+  }
+  async function saveCo(id, patch) {
+    const updated = await api(`/api/companies/${id}`, { method: 'PATCH', body: patch });
+    const i = state.companies.findIndex(c => c.id === id); if (i >= 0) state.companies[i] = updated;
+  }
+  function openCompany(id) {
+    const c = id ? state.companies.find(x => x.id === id) : { status: 'New', priority: 'Medium', region: 'NYC' };
+    const field = (k, label, type = 'text', full = false) => `<label class="${full ? 'full' : ''}">${label}${type === 'textarea' ? `<textarea name="${k}">${esc(c[k])}</textarea>` : `<input type="${type}" name="${k}" value="${esc(c[k])}">`}</label>`;
+    const sel = (k, label, opts) => `<label>${label}<select name="${k}">${opts.map(o => `<option ${o === c[k] ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select></label>`;
+    let sources = []; try { sources = JSON.parse(c.sources || '[]'); } catch {}
+    const web = safeUrl(c.website);
+    openDrawer(id ? c.name : 'Add a company', `
+      ${id ? `<dl class="facts">
+        <dt>Portfolio</dt><dd>${esc(c.portfolio)}</dd>
+        <dt>Website</dt><dd>${web ? `<a href="${esc(web)}" target="_blank" rel="noopener">${esc(web.replace(/^https?:\/\/(www\.)?/, ''))}</a>` : '—'}</dd>
+        <dt>Address</dt><dd>${esc(c.address) || '—'}</dd>
+        <dt>Why PGS fits</dt><dd>${esc(c.why_fit) || '—'}</dd>
+        <dt>Last contacted</dt><dd>${esc(fmtDate(c.last_contacted)) || '—'}</dd>
+        <dt>Sources</dt><dd>${sources.filter(safeUrl).slice(0, 4).map(s => `<a href="${esc(s)}" target="_blank" rel="noopener">${esc(s.replace(/^https?:\/\/(www\.)?/, '').slice(0, 50))}</a>`).join('<br>') || '—'}</dd>
+      </dl>` : ''}
+      <form class="form" id="coForm">
+        ${field('name', 'Company', 'text', true)}
+        ${sel('region', 'Region', ['NYC', 'Westchester'])}${field('portfolio', 'Portfolio')}
+        ${field('phone', 'Phone', 'tel')}${field('email', 'Email', 'email')}
+        ${field('contact_name', 'Contact name')}${field('contact_title', 'Contact title')}
+        ${field('website', 'Website', 'url')}${field('vendor_page', 'Vendor page', 'url')}
+        ${sel('status', 'Status', state.meta.companyStatuses)}${sel('priority', 'Priority', ['High', 'Medium', 'Low'])}
+        ${field('last_contacted', 'Last contacted', 'date')}${field('next_follow_up', 'Next follow-up', 'date')}
+        ${field('notes', 'Office notes', 'textarea', true)}
+        <div class="actions"><button type="button" class="btn ghost" id="coCancel">Cancel</button><button class="btn primary">Save</button></div>
+      </form>`);
+    $('#coCancel').addEventListener('click', closeDrawer);
+    $('#coForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      const body = Object.fromEntries(new FormData(e.target));
+      try {
+        if (id) await saveCo(id, body); else { const r = await api('/api/companies', { method: 'POST', body }); if (r.result !== 'added') toast('That company is already on the list'); state.companies = await api('/api/companies'); }
+        closeDrawer(); toast('Saved'); render();
+      } catch (err) { toast(err.message); }
+    });
+  }
+
+  // ---------- Runs + settings
+  function renderRuns() {
+    $('#main').innerHTML = `
+      <h2 class="page">Search log</h2>
+      <p class="sub">Each automatic search adds new bids and companies here. Items already on file are not added twice, and your statuses and notes are never overwritten.</p>
+      <div class="table-wrap"><table style="min-width:600px"><thead><tr><th>When</th><th>Search</th><th>Added</th><th>Updated</th><th>Summary</th></tr></thead><tbody>
+      ${state.runs.map(r => `<tr style="cursor:default"><td class="num">${esc(new Date(r.ran_at.replace(' ', 'T') + 'Z').toLocaleString('en-US', { timeZone: 'America/New_York', dateStyle: 'medium', timeStyle: 'short' }))}</td><td>${esc(r.kind)}</td><td class="num">${r.added}</td><td class="num">${r.updated}</td><td class="m">${esc(r.summary)}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">No searches yet.</td></tr>'}
+      </tbody></table></div>`;
+  }
+  function renderSettings() {
+    $('#main').innerHTML = `
+      <h2 class="page">Settings</h2>
+      <p class="sub">Signed in as office@primegroupsolution.com.</p>
+      <div class="grid2">
+        <div class="card"><h3>Change password</h3>
+          <form class="form" id="pwForm" style="grid-template-columns:1fr">
+            <label>Current password<input type="password" name="current" required autocomplete="current-password"></label>
+            <label>New password (10+ characters)<input type="password" name="next" required minlength="10" autocomplete="new-password"></label>
+            <div class="actions"><button class="btn primary">Update password</button></div>
+          </form></div>
+        <div class="card"><h3>Automatic searches</h3>
+          <p class="m" style="margin:0 0 8px">Every weekday morning the bid finder checks public bid sites (NYS Contract Reporter, City Record, NYCHA, SCA, DASNY, SAM.gov) and your Gmail for new invites, then adds matches here.</p>
+          <p class="m" style="margin:0">Every Monday it adds new NYC and Westchester management companies to contact. Nothing is ever emailed or sent from this app.</p></div>
+      </div>`;
+    $('#pwForm').addEventListener('submit', async e => {
+      e.preventDefault(); const f = Object.fromEntries(new FormData(e.target));
+      try { await api('/api/password', { method: 'POST', body: f }); e.target.reset(); toast('Password updated'); } catch (err) { toast(err.message); }
+    });
+  }
+
+  boot();
+})();

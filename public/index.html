@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PGS Office</title>
+<link rel="icon" href="/pgs-logo.png">
+<link rel="preconnect" href="https://api.fontshare.com">
+<link href="https://api.fontshare.com/v2/css?f[]=general-sans@400,500,600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div id="login" class="login hidden">
+  <form id="loginForm" class="login-card" autocomplete="on">
+    <img src="/pgs-logo.png" alt="Prime Group Solution" class="login-logo">
+    <h1>Office sign in</h1>
+    <label>Email<input type="email" name="email" required autocomplete="username" value="office@primegroupsolution.com"></label>
+    <label>Password<input type="password" name="password" required autocomplete="current-password"></label>
+    <p class="err" id="loginErr" role="alert"></p>
+    <button type="submit" class="btn primary">Sign in</button>
+  </form>
+</div>
+
+<div id="app" class="hidden">
+  <header class="top">
+    <img src="/pgs-logo.png" alt="Prime Group Solution" class="top-logo">
+    <nav class="tabs" role="tablist">
+      <button data-view="overview" class="active">Overview</button>
+      <button data-view="bids">Bids</button>
+      <button data-view="companies">Management companies</button>
+      <button data-view="runs">Search log</button>
+      <button data-view="settings">Settings</button>
+    </nav>
+    <button id="logout" class="btn ghost small">Sign out</button>
+  </header>
+  <main id="main"></main>
+</div>
+
+<div id="drawer" class="drawer hidden" role="dialog" aria-modal="true">
+  <div class="drawer-panel">
+    <div class="drawer-head"><h2 id="drawerTitle"></h2><button class="btn ghost small" id="drawerClose">Close</button></div>
+    <div id="drawerBody"></div>
+  </div>
+</div>
+<div id="toast" class="toast hidden"></div>
+<script src="/app.js"></script>
+</body>
+</html>
