@@ -35,6 +35,9 @@ CREATE TABLE IF NOT EXISTS subs (
   crew_size TEXT, years_in_business TEXT, gl_answer TEXT, wc_answer TEXT, licensed_answer TEXT, references_answer TEXT, language TEXT, applicant_message TEXT,
   submitted_on TEXT, source TEXT, status TEXT DEFAULT 'New application', rating TEXT, gl_coi_expires TEXT, wc_coi_expires TEXT, w9_on_file TEXT, agreement_signed TEXT,
   invited_on TEXT, next_follow_up TEXT, notes TEXT, found_date TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS tasks (
+  id INTEGER PRIMARY KEY, dedupe_key TEXT UNIQUE, title TEXT NOT NULL, category TEXT, due_date TEXT, link TEXT, related_type TEXT, related_id INTEGER,
+  notes TEXT, auto INTEGER DEFAULT 0, done INTEGER DEFAULT 0, done_at TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, kind TEXT, ran_at TEXT DEFAULT CURRENT_TIMESTAMP, added INTEGER, updated INTEGER, skipped INTEGER, summary TEXT);
 `);
 
@@ -49,7 +52,7 @@ const SUB_FIELDS = [...SUB_APPLICANT_FIELDS, 'source','status','rating','gl_coi_
 const SUB_STATUSES = ['Prospect','Invited','New application','Reviewing','Docs requested','Approved','On hold','Not approved'];
 const subKey = c => { const e = String(c.email || '').trim().toLowerCase(); return e ? 'e:' + e : 'c:' + coKey({ name: c.company }); };
 const BID_STATUSES = ['New','Reviewing','Bidding','Submitted','Won','Lost','Pass'];
-const CO_STATUSES = ['New','To contact','Contacted','Follow up','Meeting set','Approved vendor','Not interested'];
+const CO_STATUSES = ['New','To contact','Contacted','Vendor application sent','Follow up','Meeting set','Approved vendor','Not interested'];
 
 const clean = (v) => v == null ? '' : (Array.isArray(v) ? JSON.stringify(v) : String(v)).slice(0, 4000);
 
@@ -71,6 +74,7 @@ function insertBid(b) {
   return 'added';
 }
 function insertCompany(c) {
+  if (c && !c.vendor_page && c.vendor_url) c = { ...c, vendor_page: c.vendor_url };
   const row = {}; CO_FIELDS.forEach(f => row[f] = clean(c[f]));
   if (!row.name) return 'skipped';
   if (!CO_STATUSES.includes(row.status)) row.status = 'New';
@@ -109,6 +113,52 @@ function insertSub(c) {
   return 'added';
 }
 
+// To-do list: office tasks plus tasks the app creates from the lists
+const TASK_CATS = ['Vendor registration', 'Bid deadline', 'Management follow-up', 'Subcontractor', 'Office'];
+const todayNY = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date());
+const addDays = (d, n) => { const x = new Date(d + 'T12:00:00Z'); x.setUTCDate(x.getUTCDate() + n); return x.toISOString().slice(0, 10); };
+function syncAutoTasks() {
+  const today = todayNY();
+  const want = new Map();
+  const put = t => want.set(t.dedupe_key, t);
+  for (const c of db.prepare(`SELECT * FROM companies WHERE status NOT IN ('Approved vendor','Not interested','Vendor application sent')`).all()) {
+    const vp = /^https?:\/\//i.test(c.vendor_page || '') ? c.vendor_page : '';
+    if (vp) {
+      const isForm = /vendor|bcscoi|supplier|register/i.test(vp);
+      put({ dedupe_key: `vendor:${c.id}`, title: isForm ? `Register as an approved vendor with ${c.name}` : `Ask ${c.name} how to become an approved vendor`,
+        category: 'Vendor registration', due_date: '', link: vp, related_type: 'company', related_id: c.id,
+        notes: isForm ? 'Fill out their vendor portal. Have the PGS COI, W-9 and trade list ready.' : 'Their site has no vendor portal. Use their contact page or call.' });
+    } else if (/vendor/i.test(c.email || '')) {
+      put({ dedupe_key: `vendor:${c.id}`, title: `Email ${c.name}'s vendor team to get approved`, category: 'Vendor registration', due_date: '',
+        link: '', related_type: 'company', related_id: c.id, notes: `Vendor email: ${c.email}` });
+    }
+    if (c.next_follow_up && c.next_follow_up <= addDays(today, 7))
+      put({ dedupe_key: `cofu:${c.id}:${c.next_follow_up}`, title: `Follow up with ${c.name}`, category: 'Management follow-up', due_date: c.next_follow_up,
+        link: '', related_type: 'company', related_id: c.id, notes: c.phone ? `Phone: ${c.phone}` : '' });
+  }
+  for (const b of db.prepare(`SELECT * FROM bids WHERE status IN ('Reviewing','Bidding') AND due_date != ''`).all()) {
+    if (b.due_date >= today && b.due_date <= addDays(today, 14))
+      put({ dedupe_key: `bid:${b.id}:${b.due_date}`, title: `Submit bid: ${b.title}`, category: 'Bid deadline', due_date: b.due_date,
+        link: /^https?:\/\//i.test(b.url || '') ? b.url : '', related_type: 'bid', related_id: b.id, notes: [b.agency, b.due_time].filter(Boolean).join(' · ') });
+  }
+  for (const x of db.prepare(`SELECT * FROM subs WHERE status NOT IN ('Not approved')`).all()) {
+    if (x.status === 'New application')
+      put({ dedupe_key: `subnew:${x.id}`, title: `Review subcontractor application: ${x.company}`, category: 'Subcontractor', due_date: '',
+        link: '', related_type: 'sub', related_id: x.id, notes: x.trades || '' });
+    if (x.next_follow_up && x.next_follow_up <= addDays(today, 7))
+      put({ dedupe_key: `subfu:${x.id}:${x.next_follow_up}`, title: `Follow up with ${x.company}`, category: 'Subcontractor', due_date: x.next_follow_up,
+        link: '', related_type: 'sub', related_id: x.id, notes: x.status });
+  }
+  const ins = db.prepare(`INSERT OR IGNORE INTO tasks (dedupe_key, title, category, due_date, link, related_type, related_id, notes, auto) VALUES (@dedupe_key, @title, @category, @due_date, @link, @related_type, @related_id, @notes, 1)`);
+  const tx = db.transaction(() => {
+    for (const t of want.values()) ins.run(t);
+    // close app-made tasks whose reason is gone (company approved, bid submitted, application reviewed)
+    for (const t of db.prepare('SELECT id, dedupe_key FROM tasks WHERE auto = 1 AND done = 0').all())
+      if (!want.has(t.dedupe_key)) db.prepare(`UPDATE tasks SET done = 1, done_at = CURRENT_TIMESTAMP, notes = TRIM(COALESCE(notes,'') || ' (closed automatically)') WHERE id = ?`).run(t.id);
+  });
+  tx();
+}
+
 // First start: admin user and seed data
 if (!db.prepare('SELECT COUNT(*) n FROM users').get().n) {
   const pw = ADMIN_PASSWORD || crypto.randomBytes(9).toString('base64url');
@@ -123,6 +173,9 @@ if (!db.prepare('SELECT COUNT(*) n FROM bids').get().n && fs.existsSync(seedPath
   db.prepare('INSERT INTO runs (kind, added, updated, skipped, summary) VALUES (?,?,?,?,?)')
     .run('Initial load', (seed.bids || []).length + (seed.companies || []).length, 0, 0, `Loaded ${(seed.bids||[]).length} bids and ${(seed.companies||[]).length} management companies.`);
 }
+
+syncAutoTasks();
+setInterval(() => { try { syncAutoTasks(); } catch (e) { console.error(e); } }, 60 * 60 * 1000);
 
 const app = express();
 app.set('trust proxy', 1);
@@ -181,7 +234,7 @@ app.post('/api/password', requireAuth, (req, res) => {
 
 // Bids
 app.get('/api/bids', requireAuth, (req, res) => res.json(db.prepare(`SELECT * FROM bids ORDER BY CASE WHEN due_date = '' THEN 1 ELSE 0 END, due_date, id DESC`).all()));
-app.post('/api/bids', requireAuth, (req, res) => { const r = insertBid({ ...req.body, source: req.body.source || 'Added by office' }); res.json({ result: r }); });
+app.post('/api/bids', requireAuth, (req, res) => { const r = insertBid({ ...req.body, source: req.body.source || 'Added by office' }); syncAutoTasks(); res.json({ result: r }); });
 app.patch('/api/bids/:id', requireAuth, (req, res) => {
   const sets = [], vals = [];
   for (const f of BID_FIELDS) if (f in req.body) {
@@ -190,12 +243,13 @@ app.patch('/api/bids/:id', requireAuth, (req, res) => {
   }
   if (!sets.length) return res.status(400).json({ error: 'Nothing to change.' });
   db.prepare(`UPDATE bids SET ${sets.join(', ')}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(...vals, req.params.id);
+  syncAutoTasks();
   res.json(db.prepare('SELECT * FROM bids WHERE id = ?').get(req.params.id));
 });
 
 // Companies
 app.get('/api/companies', requireAuth, (req, res) => res.json(db.prepare(`SELECT * FROM companies ORDER BY CASE priority WHEN 'High' THEN 0 WHEN 'Medium' THEN 1 ELSE 2 END, name`).all()));
-app.post('/api/companies', requireAuth, (req, res) => res.json({ result: insertCompany(req.body) }));
+app.post('/api/companies', requireAuth, (req, res) => { const r = insertCompany(req.body); syncAutoTasks(); res.json({ result: r }); });
 app.patch('/api/companies/:id', requireAuth, (req, res) => {
   const sets = [], vals = [];
   for (const f of CO_FIELDS) if (f in req.body) {
@@ -204,12 +258,13 @@ app.patch('/api/companies/:id', requireAuth, (req, res) => {
   }
   if (!sets.length) return res.status(400).json({ error: 'Nothing to change.' });
   db.prepare(`UPDATE companies SET ${sets.join(', ')}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(...vals, req.params.id);
+  syncAutoTasks();
   res.json(db.prepare('SELECT * FROM companies WHERE id = ?').get(req.params.id));
 });
 
 // Subcontractors
 app.get('/api/subs', requireAuth, (req, res) => res.json(db.prepare(`SELECT * FROM subs ORDER BY CASE status WHEN 'New application' THEN 0 WHEN 'Reviewing' THEN 1 WHEN 'Docs requested' THEN 2 WHEN 'Approved' THEN 3 WHEN 'Invited' THEN 4 WHEN 'Prospect' THEN 5 ELSE 6 END, submitted_on DESC, company`).all()));
-app.post('/api/subs', requireAuth, (req, res) => res.json({ result: insertSub({ ...req.body, source: req.body.source || 'Added by office' }) }));
+app.post('/api/subs', requireAuth, (req, res) => { const r = insertSub({ ...req.body, source: req.body.source || 'Added by office' }); syncAutoTasks(); res.json({ result: r }); });
 app.patch('/api/subs/:id', requireAuth, (req, res) => {
   const sets = [], vals = [];
   for (const f of SUB_FIELDS) if (f in req.body) {
@@ -218,11 +273,40 @@ app.patch('/api/subs/:id', requireAuth, (req, res) => {
   }
   if (!sets.length) return res.status(400).json({ error: 'Nothing to change.' });
   db.prepare(`UPDATE subs SET ${sets.join(', ')}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(...vals, req.params.id);
+  syncAutoTasks();
   res.json(db.prepare('SELECT * FROM subs WHERE id = ?').get(req.params.id));
 });
 
+// To-do
+app.get('/api/tasks', requireAuth, (req, res) => res.json(db.prepare(`SELECT * FROM tasks ORDER BY done, CASE WHEN due_date = '' OR due_date IS NULL THEN 1 ELSE 0 END, due_date, id`).all()));
+app.post('/api/tasks', requireAuth, (req, res) => {
+  const title = clean(req.body.title).trim(); if (!title) return res.status(400).json({ error: 'Add a short description.' });
+  const cat = TASK_CATS.includes(req.body.category) ? req.body.category : 'Office';
+  const r = db.prepare('INSERT INTO tasks (dedupe_key, title, category, due_date, link, notes, auto) VALUES (?,?,?,?,?,?,0)')
+    .run('manual:' + crypto.randomBytes(8).toString('hex'), title, cat, clean(req.body.due_date), clean(req.body.link), clean(req.body.notes));
+  res.json(db.prepare('SELECT * FROM tasks WHERE id = ?').get(r.lastInsertRowid));
+});
+app.patch('/api/tasks/:id', requireAuth, (req, res) => {
+  const t = db.prepare('SELECT * FROM tasks WHERE id = ?').get(req.params.id); if (!t) return res.status(404).json({ error: 'Not found.' });
+  const sets = [], vals = [];
+  for (const f of ['title', 'due_date', 'link', 'notes', 'category']) if (f in req.body) { sets.push(`${f} = ?`); vals.push(clean(req.body[f])); }
+  if ('done' in req.body) { const d = req.body.done ? 1 : 0; sets.push('done = ?', 'done_at = ?'); vals.push(d, d ? new Date().toISOString() : null); }
+  if (!sets.length) return res.status(400).json({ error: 'Nothing to change.' });
+  db.prepare(`UPDATE tasks SET ${sets.join(', ')} WHERE id = ?`).run(...vals, t.id);
+  // finishing a vendor registration moves the company forward
+  if (req.body.done && t.category === 'Vendor registration' && t.related_type === 'company')
+    db.prepare(`UPDATE companies SET status = 'Vendor application sent', last_contacted = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status IN ('New','To contact','Contacted','Follow up')`).run(todayNY(), t.related_id);
+  res.json(db.prepare('SELECT * FROM tasks WHERE id = ?').get(t.id));
+});
+app.delete('/api/tasks/:id', requireAuth, (req, res) => {
+  const t = db.prepare('SELECT auto FROM tasks WHERE id = ?').get(req.params.id);
+  if (!t) return res.status(404).json({ error: 'Not found.' });
+  if (t.auto) return res.status(400).json({ error: 'App-made tasks can be checked off, not deleted.' });
+  db.prepare('DELETE FROM tasks WHERE id = ?').run(req.params.id); res.json({ ok: true });
+});
+
 app.get('/api/runs', requireAuth, (req, res) => res.json(db.prepare('SELECT * FROM runs ORDER BY id DESC LIMIT 50').all()));
-app.get('/api/meta', requireAuth, (req, res) => res.json({ bidStatuses: BID_STATUSES, companyStatuses: CO_STATUSES, subStatuses: SUB_STATUSES, formUrl: 'https://www.primegroupsolution.com/subcontractors' }));
+app.get('/api/meta', requireAuth, (req, res) => res.json({ bidStatuses: BID_STATUSES, companyStatuses: CO_STATUSES, subStatuses: SUB_STATUSES, taskCategories: TASK_CATS, formUrl: 'https://www.primegroupsolution.com/subcontractors' }));
 
 function toCsv(rows, fields) {
   const esc = v => { let s = String(v ?? ''); if (/^[=+\-@]/.test(s)) s = "'" + s; return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
@@ -250,6 +334,7 @@ app.post('/api/ingest', (req, res) => {
     for (const c of (req.body.subs || [])) counts[insertSub(c)]++;
   });
   tx();
+  syncAutoTasks();
   if (!(req.body.quiet && counts.added === 0)) db.prepare('INSERT INTO runs (kind, added, updated, skipped, summary) VALUES (?,?,?,?,?)')
     .run(clean(req.body.kind || 'Daily search'), counts.added, counts.updated, counts.skipped, clean(req.body.summary || ''));
   res.json(counts);

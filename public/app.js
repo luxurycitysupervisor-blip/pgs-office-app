@@ -2,7 +2,8 @@
   const $ = (s, el = document) => el.querySelector(s);
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const safeUrl = u => /^https?:\/\//i.test(String(u || '')) ? u : '';
-  const state = { bids: [], companies: [], subs: [], runs: [], meta: { bidStatuses: [], companyStatuses: [], subStatuses: [] }, view: 'overview',
+  const state = { bids: [], companies: [], subs: [], tasks: [], runs: [],
+    taskFilter: { show: 'open', cat: '' }, meta: { bidStatuses: [], companyStatuses: [], subStatuses: [] }, view: 'overview',
     subFilter: { q: '', status: 'pipeline', trade: '', flag: '' },
     bidFilter: { q: '', status: 'active', fit: '', kind: '', hidePast: true }, coFilter: { q: '', region: '', status: '', priority: '' } };
 
@@ -30,8 +31,8 @@
     await loadAll(); render();
   }
   async function loadAll() {
-    const [bids, companies, subs, runs, meta] = await Promise.all([api('/api/bids'), api('/api/companies'), api('/api/subs'), api('/api/runs'), api('/api/meta')]);
-    Object.assign(state, { bids, companies, subs, runs, meta });
+    const [bids, companies, subs, tasks, runs, meta] = await Promise.all([api('/api/bids'), api('/api/companies'), api('/api/subs'), api('/api/tasks'), api('/api/runs'), api('/api/meta')]);
+    Object.assign(state, { bids, companies, subs, tasks, runs, meta });
   }
 
   $('#loginForm').addEventListener('submit', async e => {
@@ -50,7 +51,8 @@
 
   function render() {
     document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('active', b.dataset.view === state.view));
-    ({ overview: renderOverview, bids: renderBids, companies: renderCompanies, subs: renderSubs, runs: renderRuns, settings: renderSettings })[state.view]();
+    const tb = document.querySelector('[data-view=todo] .badge'); if (tb) { const n = openTasks().length; tb.textContent = n; tb.hidden = !n; }
+    ({ overview: renderOverview, todo: renderTodo, bids: renderBids, companies: renderCompanies, subs: renderSubs, runs: renderRuns, settings: renderSettings })[state.view]();
   }
 
   const fitPill = f => f ? `<span class="pill ${esc(String(f).toLowerCase())}">${esc(f)}</span>` : '';
@@ -84,6 +86,8 @@
         <div class="kpi"><div class="label">Managers to contact</div><div class="value">${toContact.length}</div><div class="hint">${followUps.length} follow-ups due</div></div>
         <div class="kpi"><div class="label">Sub applications</div><div class="value">${subReview.length}</div><div class="hint">To review or waiting on documents</div></div>
       </div>
+      <div class="card todo-card"><h3>To-do <a href="#" id="goTodo" class="m" style="float:right;font-weight:400">See all ${openTasks().length}</a></h3>
+        <div class="tasks">${openTasks().slice(0, 6).map(t => taskRow(t, true)).join('') || '<div class="empty">All caught up.</div>'}</div></div>
       <div class="grid2">
         <div class="card"><h3>Bids due soon</h3><div class="list">${dueSoon.map(b => `
           <div class="item" data-bid="${b.id}"><div><div class="t">${esc(b.title)}</div><div class="m">${esc(b.agency)} · ${esc(b.status)}</div></div><div>${duePill(b)}</div></div>`).join('') || '<div class="empty">Nothing due in the next 14 days.</div>'}</div></div>
@@ -100,6 +104,8 @@
     $('#main').querySelectorAll('[data-bid]').forEach(el => el.addEventListener('click', () => openBid(+el.dataset.bid)));
     $('#main').querySelectorAll('[data-co]').forEach(el => el.addEventListener('click', () => openCompany(+el.dataset.co)));
     $('#main').querySelectorAll('[data-sub]').forEach(el => el.addEventListener('click', () => openSub(+el.dataset.sub)));
+    $('#goTodo').addEventListener('click', e => { e.preventDefault(); state.view = 'todo'; render(); });
+    wireTasks($('.todo-card'));
   }
 
   // ---------- Bids
@@ -163,6 +169,7 @@
   async function saveBid(id, patch) {
     const updated = await api(`/api/bids/${id}`, { method: 'PATCH', body: patch });
     const i = state.bids.findIndex(b => b.id === id); if (i >= 0) state.bids[i] = updated;
+    state.tasks = await api('/api/tasks');
   }
   function openBid(id) {
     const b = id ? state.bids.find(x => x.id === id) : { status: 'New', fit: 'Medium', kind: 'GC invite' };
@@ -197,7 +204,7 @@
       e.preventDefault();
       const body = Object.fromEntries(new FormData(e.target));
       try {
-        if (id) await saveBid(id, body); else { const r = await api('/api/bids', { method: 'POST', body }); if (r.result !== 'added') toast('That bid is already on the list'); state.bids = await api('/api/bids'); }
+        if (id) await saveBid(id, body); else { const r = await api('/api/bids', { method: 'POST', body }); if (r.result !== 'added') toast('That bid is already on the list'); state.bids = await api('/api/bids'); state.tasks = await api('/api/tasks'); }
         closeDrawer(); toast('Saved'); render();
       } catch (err) { toast(err.message); }
     });
@@ -254,6 +261,7 @@
   async function saveCo(id, patch) {
     const updated = await api(`/api/companies/${id}`, { method: 'PATCH', body: patch });
     const i = state.companies.findIndex(c => c.id === id); if (i >= 0) state.companies[i] = updated;
+    state.tasks = await api('/api/tasks');
   }
   function openCompany(id) {
     const c = id ? state.companies.find(x => x.id === id) : { status: 'New', priority: 'Medium', region: 'NYC' };
@@ -286,10 +294,81 @@
       e.preventDefault();
       const body = Object.fromEntries(new FormData(e.target));
       try {
-        if (id) await saveCo(id, body); else { const r = await api('/api/companies', { method: 'POST', body }); if (r.result !== 'added') toast('That company is already on the list'); state.companies = await api('/api/companies'); }
+        if (id) await saveCo(id, body); else { const r = await api('/api/companies', { method: 'POST', body }); if (r.result !== 'added') toast('That company is already on the list'); state.companies = await api('/api/companies'); state.tasks = await api('/api/tasks'); }
         closeDrawer(); toast('Saved'); render();
       } catch (err) { toast(err.message); }
     });
+  }
+
+  // ---------- To-do
+  function taskGroup(t) {
+    if (t.done) return 'Done';
+    const d = daysUntil(t.due_date);
+    if (d === null) return 'No date';
+    if (d < 0) return 'Overdue';
+    if (d === 0) return 'Today';
+    if (d <= 7) return 'Next 7 days';
+    return 'Later';
+  }
+  const openTasks = () => state.tasks.filter(t => !t.done);
+  function taskRow(t, compact = false) {
+    const link = safeUrl(t.link);
+    const d = daysUntil(t.due_date);
+    const due = t.due_date ? `<span class="${d < 0 && !t.done ? 'pill soon' : d !== null && d <= 2 && !t.done ? 'pill medium' : 'num m'}">${esc(fmtDate(t.due_date))}</span>` : '';
+    const linkLabel = t.category === 'Vendor registration' ? 'Open vendor page' : t.category === 'Bid deadline' ? 'Open listing' : 'Open link';
+    const rel = t.related_type === 'company' ? 'View company' : t.related_type === 'bid' ? 'View bid' : t.related_type === 'sub' ? 'View subcontractor' : '';
+    return `<div class="task ${t.done ? 'done' : ''}" data-task="${t.id}">
+      <input type="checkbox" class="tcheck" data-check="${t.id}" ${t.done ? 'checked' : ''} aria-label="Mark done">
+      <div class="tbody"><div class="t">${esc(t.title)}</div>
+        <div class="m">${esc(t.category)}${t.notes && !compact ? ' · ' + esc(t.notes) : ''}</div>
+        ${compact ? '' : `<div class="tlinks">${link ? `<a href="${esc(link)}" target="_blank" rel="noopener">${linkLabel}</a>` : ''}${rel ? `<a href="#" data-rel="${esc(t.related_type)}:${t.related_id}">${rel}</a>` : ''}${!t.auto ? `<a href="#" data-del="${t.id}">Delete</a>` : ''}</div>`}
+      </div><div class="tdue">${due}</div></div>`;
+  }
+  function wireTasks(root) {
+    root.querySelectorAll('[data-check]').forEach(cb => cb.addEventListener('change', async () => {
+      const id = +cb.dataset.check;
+      try {
+        const upd = await api(`/api/tasks/${id}`, { method: 'PATCH', body: { done: cb.checked } });
+        const i = state.tasks.findIndex(t => t.id === id); if (i >= 0) state.tasks[i] = upd;
+        if (upd.category === 'Vendor registration' && cb.checked) state.companies = await api('/api/companies');
+        toast(cb.checked ? 'Done' : 'Reopened'); render();
+      } catch (err) { toast(err.message); }
+    }));
+    root.querySelectorAll('[data-rel]').forEach(a => a.addEventListener('click', e => { e.preventDefault();
+      const [k, id] = a.dataset.rel.split(':'); ({ company: openCompany, bid: openBid, sub: openSub })[k](+id); }));
+    root.querySelectorAll('[data-del]').forEach(a => a.addEventListener('click', async e => { e.preventDefault();
+      if (!confirm('Delete this task?')) return;
+      await api(`/api/tasks/${a.dataset.del}`, { method: 'DELETE' }); state.tasks = state.tasks.filter(t => t.id !== +a.dataset.del); render(); }));
+  }
+  function renderTodo() {
+    const f = state.taskFilter;
+    const cats = state.meta.taskCategories || [];
+    const list = state.tasks.filter(t => (f.show === 'done' ? t.done : !t.done) && (!f.cat || t.category === f.cat));
+    const order = f.show === 'done' ? ['Done'] : ['Overdue', 'Today', 'Next 7 days', 'Later', 'No date'];
+    const groups = order.map(g => [g, list.filter(t => taskGroup(t) === g)]).filter(([, a]) => a.length);
+    if (f.show === 'done') groups.forEach(([, a]) => a.sort((x, y) => String(y.done_at).localeCompare(String(x.done_at))));
+    const counts = Object.fromEntries(cats.map(c => [c, openTasks().filter(t => t.category === c).length]));
+    $('#main').innerHTML = `
+      <h2 class="page">To-do</h2>
+      <p class="sub">Your office tasks. The app adds vendor registrations, bid deadlines, follow-ups and new applications by itself and checks them off when the job is done.</p>
+      <form class="quickadd" id="taskForm">
+        <input name="title" placeholder="Add a task, e.g. Call Rose Associates about vendor approval" aria-label="Task" required>
+        <input type="date" name="due_date" aria-label="Due date">
+        <select name="category" aria-label="Category">${cats.map(c => `<option ${c === 'Office' ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>
+        <button class="btn primary">Add</button>
+      </form>
+      <div class="toolbar">
+        <div class="seg"><button data-show="open" class="${f.show === 'open' ? 'on' : ''}">Open (${openTasks().length})</button><button data-show="done" class="${f.show === 'done' ? 'on' : ''}">Done</button></div>
+        <div class="chips"><button data-cat="" class="${!f.cat ? 'on' : ''}">All</button>${cats.map(c => `<button data-cat="${esc(c)}" class="${f.cat === c ? 'on' : ''}">${esc(c)}${counts[c] ? ` <span class="cnt">${counts[c]}</span>` : ''}</button>`).join('')}</div>
+      </div>
+      <div id="taskList">${groups.map(([g, a]) => `<div class="tgroup"><h3>${esc(g)} <span class="m">${a.length}</span></h3><div class="card tasks">${a.map(t => taskRow(t)).join('')}</div></div>`).join('') || `<div class="card"><div class="empty">${f.show === 'done' ? 'Nothing checked off yet.' : 'All caught up.'}</div></div>`}</div>`;
+    $('#taskForm').addEventListener('submit', async e => {
+      e.preventDefault(); const body = Object.fromEntries(new FormData(e.target));
+      try { const t = await api('/api/tasks', { method: 'POST', body }); state.tasks.push(t); toast('Added'); render(); } catch (err) { toast(err.message); }
+    });
+    $('#main').querySelectorAll('[data-show]').forEach(b => b.addEventListener('click', () => { f.show = b.dataset.show; render(); }));
+    $('#main').querySelectorAll('[data-cat]').forEach(b => b.addEventListener('click', () => { f.cat = b.dataset.cat; render(); }));
+    wireTasks($('#main'));
   }
 
   // ---------- Subcontractors
@@ -386,6 +465,7 @@
   async function saveSub(id, patch) {
     const updated = await api(`/api/subs/${id}`, { method: 'PATCH', body: patch });
     const i = state.subs.findIndex(x => x.id === id); if (i >= 0) state.subs[i] = updated;
+    state.tasks = await api('/api/tasks');
   }
   function inviteText(x) {
     const hi = x.contact_name ? `Hello ${x.contact_name.split(' ')[0]},` : 'Hello,';
@@ -451,7 +531,7 @@
       e.preventDefault();
       const body = Object.fromEntries(new FormData(e.target));
       try {
-        if (id) await saveSub(id, body); else { const r = await api('/api/subs', { method: 'POST', body }); if (r.result !== 'added') toast('That company is already on the list'); state.subs = await api('/api/subs'); }
+        if (id) await saveSub(id, body); else { const r = await api('/api/subs', { method: 'POST', body }); if (r.result !== 'added') toast('That company is already on the list'); state.subs = await api('/api/subs'); state.tasks = await api('/api/tasks'); }
         closeDrawer(); toast('Saved'); render();
       } catch (err) { toast(err.message); }
     });
