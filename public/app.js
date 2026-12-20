@@ -2,7 +2,8 @@
   const $ = (s, el = document) => el.querySelector(s);
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const safeUrl = u => /^https?:\/\//i.test(String(u || '')) ? u : '';
-  const state = { bids: [], companies: [], runs: [], meta: { bidStatuses: [], companyStatuses: [] }, view: 'overview',
+  const state = { bids: [], companies: [], subs: [], runs: [], meta: { bidStatuses: [], companyStatuses: [], subStatuses: [] }, view: 'overview',
+    subFilter: { q: '', status: 'pipeline', trade: '', flag: '' },
     bidFilter: { q: '', status: 'active', fit: '', kind: '', hidePast: true }, coFilter: { q: '', region: '', status: '', priority: '' } };
 
   const todayNY = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date());
@@ -29,8 +30,8 @@
     await loadAll(); render();
   }
   async function loadAll() {
-    const [bids, companies, runs, meta] = await Promise.all([api('/api/bids'), api('/api/companies'), api('/api/runs'), api('/api/meta')]);
-    Object.assign(state, { bids, companies, runs, meta });
+    const [bids, companies, subs, runs, meta] = await Promise.all([api('/api/bids'), api('/api/companies'), api('/api/subs'), api('/api/runs'), api('/api/meta')]);
+    Object.assign(state, { bids, companies, subs, runs, meta });
   }
 
   $('#loginForm').addEventListener('submit', async e => {
@@ -49,7 +50,7 @@
 
   function render() {
     document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('active', b.dataset.view === state.view));
-    ({ overview: renderOverview, bids: renderBids, companies: renderCompanies, runs: renderRuns, settings: renderSettings })[state.view]();
+    ({ overview: renderOverview, bids: renderBids, companies: renderCompanies, subs: renderSubs, runs: renderRuns, settings: renderSettings })[state.view]();
   }
 
   const fitPill = f => f ? `<span class="pill ${esc(String(f).toLowerCase())}">${esc(f)}</span>` : '';
@@ -71,6 +72,8 @@
     const weekAgo = new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 10);
     const newBids = state.bids.filter(b => b.status === 'New' && b.found_date >= weekAgo && !(daysUntil(b.due_date) < 0));
     const lastRun = state.runs[0];
+    const subReview = state.subs.filter(x => ['New application', 'Reviewing', 'Docs requested'].includes(x.status));
+    const subAlerts = state.subs.filter(x => subIssues(x).length && !['Not approved', 'Prospect', 'Invited'].includes(x.status));
     $('#main').innerHTML = `
       <h2 class="page">Overview</h2>
       <p class="sub">${lastRun ? `Last update: ${esc(lastRun.kind)}, ${esc(new Date(lastRun.ran_at.replace(' ', 'T') + 'Z').toLocaleString('en-US', { timeZone: 'America/New_York', dateStyle: 'medium', timeStyle: 'short' }))}` : 'No searches run yet.'}</p>
@@ -79,6 +82,7 @@
         <div class="kpi"><div class="label">Due in next 14 days</div><div class="value">${dueSoon.length}</div><div class="hint">Not yet submitted</div></div>
         <div class="kpi"><div class="label">Submitted, waiting</div><div class="value">${submitted.length}</div><div class="hint">${fmtMoney(subVal)} in proposals</div></div>
         <div class="kpi"><div class="label">Managers to contact</div><div class="value">${toContact.length}</div><div class="hint">${followUps.length} follow-ups due</div></div>
+        <div class="kpi"><div class="label">Sub applications</div><div class="value">${subReview.length}</div><div class="hint">To review or waiting on documents</div></div>
       </div>
       <div class="grid2">
         <div class="card"><h3>Bids due soon</h3><div class="list">${dueSoon.map(b => `
@@ -90,9 +94,12 @@
         <div class="card"><h3>Management follow-ups</h3><div class="list">${(followUps.length ? followUps : toContact.filter(c => c.priority === 'High').slice(0, 6)).map(c => `
           <div class="item" data-co="${c.id}"><div><div class="t">${esc(c.name)}</div><div class="m">${esc(c.region)} · ${esc(c.portfolio)}</div></div><div class="m">${c.next_follow_up ? esc(fmtDate(c.next_follow_up)) : esc(c.status)}</div></div>`).join('') || '<div class="empty">No follow-ups due.</div>'}</div>
           ${followUps.length ? '' : '<p class="m" style="margin:8px 0 0">No follow-ups due yet. Showing high-priority firms to contact first.</p>'}</div>
+        <div class="card"><h3>Subcontractors needing action</h3><div class="list">${subAlerts.map(x => `
+          <div class="item" data-sub="${x.id}"><div><div class="t">${esc(x.company)}</div><div class="m">${esc(x.status)} · ${esc(subIssues(x).join(', '))}</div></div><div><span class="pill soon">${subIssues(x).length} open</span></div></div>`).join('') || '<div class="empty">Every active subcontractor has its paperwork in order.</div>'}</div></div>
       </div>`;
     $('#main').querySelectorAll('[data-bid]').forEach(el => el.addEventListener('click', () => openBid(+el.dataset.bid)));
     $('#main').querySelectorAll('[data-co]').forEach(el => el.addEventListener('click', () => openCompany(+el.dataset.co)));
+    $('#main').querySelectorAll('[data-sub]').forEach(el => el.addEventListener('click', () => openSub(+el.dataset.sub)));
   }
 
   // ---------- Bids
@@ -285,6 +292,171 @@
     });
   }
 
+  // ---------- Subcontractors
+  const yes = v => /^yes/i.test(String(v || '').trim());
+  const splitList = v => String(v || '').split(/\s*,\s*/).filter(Boolean);
+  function coiState(exp, answer, label) {
+    if (exp) {
+      const d = daysUntil(exp);
+      if (d < 0) return `${label} expired ${fmtDate(exp)}`;
+      if (d <= 30) return `${label} expires ${fmtDate(exp)}`;
+      return '';
+    }
+    return yes(answer) ? `${label} certificate not on file` : `No ${label === 'GL' ? 'general liability' : "workers' comp"}`;
+  }
+  function subIssues(x) {
+    if (['Prospect', 'Invited', 'Not approved'].includes(x.status)) return [];
+    const out = [];
+    const gl = coiState(x.gl_coi_expires, x.gl_answer, 'GL'); if (gl) out.push(gl);
+    const wc = coiState(x.wc_coi_expires, x.wc_answer, 'WC'); if (wc) out.push(wc);
+    if (x.w9_on_file !== 'Yes') out.push('W-9 missing');
+    if (x.agreement_signed !== 'Yes') out.push('Agreement not signed');
+    return out;
+  }
+  function insCell(answer, exp) {
+    if (exp) { const d = daysUntil(exp); return d < 0 ? `<span class="pill past">Expired</span>` : d <= 30 ? `<span class="pill soon">${esc(fmtDate(exp))}</span>` : `<span class="pill high">On file</span>`; }
+    return yes(answer) ? '<span class="pill medium">Says yes</span>' : (answer ? '<span class="pill past">No</span>' : '<span class="m">—</span>');
+  }
+  function filteredSubs() {
+    const f = state.subFilter, q = f.q.toLowerCase();
+    return state.subs.filter(x => {
+      if (f.status === 'pipeline' && x.status === 'Not approved') return false;
+      if (f.status && !['pipeline', 'all'].includes(f.status) && x.status !== f.status) return false;
+      if (f.trade && !splitList(x.trades).includes(f.trade)) return false;
+      if (f.flag === 'issues' && !subIssues(x).length) return false;
+      if (f.flag === 'ready' && (subIssues(x).length || ['Prospect', 'Invited'].includes(x.status))) return false;
+      if (q && !`${x.company} ${x.contact_name} ${x.email} ${x.trades} ${x.service_area} ${x.notes}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }
+  function renderSubs() {
+    const f = state.subFilter;
+    const trades = [...new Set(state.subs.flatMap(x => splitList(x.trades)))].sort();
+    const apps = state.subs.filter(x => x.submitted_on).length;
+    const formUrl = state.meta.formUrl;
+    $('#main').innerHTML = `
+      <h2 class="page">Subcontractors</h2>
+      <p class="sub">Trade partners who applied through the <a href="${esc(formUrl)}" target="_blank" rel="noopener">website application form</a>, plus prospects to invite. New applications are added every morning.</p>
+      <div class="kpis">
+        <div class="kpi"><div class="label">Applications received</div><div class="value">${apps}</div><div class="hint">From the website form</div></div>
+        <div class="kpi"><div class="label">To review</div><div class="value">${state.subs.filter(x => ['New application', 'Reviewing'].includes(x.status)).length}</div><div class="hint">New or reviewing</div></div>
+        <div class="kpi"><div class="label">Waiting on documents</div><div class="value">${state.subs.filter(x => x.status === 'Docs requested').length}</div><div class="hint">COI, W-9 or agreement</div></div>
+        <div class="kpi"><div class="label">Approved partners</div><div class="value">${state.subs.filter(x => x.status === 'Approved').length}</div><div class="hint">${state.subs.filter(x => x.status === 'Approved' && !subIssues(x).length).length} with paperwork complete</div></div>
+        <div class="kpi"><div class="label">Prospects to invite</div><div class="value">${state.subs.filter(x => x.status === 'Prospect').length}</div><div class="hint">${state.subs.filter(x => x.status === 'Invited').length} invited, not applied yet</div></div>
+      </div>
+      <div class="toolbar">
+        <input type="search" id="sq" placeholder="Search company, contact, trade, area" value="${esc(f.q)}" aria-label="Search subcontractors">
+        <select id="sstatus" aria-label="Status"><option value="pipeline">All except not approved</option><option value="all">All statuses</option>${state.meta.subStatuses.map(s => `<option>${esc(s)}</option>`).join('')}</select>
+        <select id="strade" aria-label="Trade"><option value="">Any trade</option>${trades.map(t => `<option>${esc(t)}</option>`).join('')}</select>
+        <select id="sflag" aria-label="Paperwork"><option value="">Any paperwork</option><option value="issues">Missing paperwork</option><option value="ready">Paperwork complete</option></select>
+        <span class="spacer"></span><span class="count" id="scount"></span>
+        <a class="btn small" href="/api/export/subs.csv">Export CSV</a>
+        <button class="btn primary small" id="addSub">Add prospect</button>
+      </div>
+      <div class="table-wrap"><table class="subs"><thead><tr><th>Company</th><th>Service area</th><th>Crew · years</th><th>Liability</th><th>Workers' comp</th><th>Paperwork</th><th>Status</th><th>Applied</th></tr></thead><tbody id="stbody"></tbody></table></div>`;
+    $('#sstatus').value = f.status; $('#strade').value = f.trade; $('#sflag').value = f.flag;
+    const draw = () => {
+      const rows = filteredSubs();
+      $('#scount').textContent = `${rows.length} of ${state.subs.length}`;
+      $('#stbody').innerHTML = rows.map(x => {
+        const iss = subIssues(x);
+        const pending = ['Prospect', 'Invited'].includes(x.status);
+        return `<tr data-id="${x.id}">
+          <td><div class="t">${esc(x.company)}</div><div class="m">${esc(x.contact_name)}${x.contact_name && x.trades ? ' · ' : ''}${esc(splitList(x.trades).join(', '))}</div></td>
+          <td class="m">${esc(splitList(x.service_area).join(', ')) || '—'}</td>
+          <td class="num">${esc(x.crew_size) || '—'}${x.years_in_business ? ' · ' + esc(x.years_in_business) + ' yrs' : ''}</td>
+          <td>${pending ? '<span class="m">—</span>' : insCell(x.gl_answer, x.gl_coi_expires)}</td>
+          <td>${pending ? '<span class="m">—</span>' : insCell(x.wc_answer, x.wc_coi_expires)}</td>
+          <td>${pending ? '<span class="m">Not applied</span>' : iss.length ? `<span class="m">${esc(iss.join(', '))}</span>` : '<span class="pill high">Complete</span>'}</td>
+          <td><select data-status="${x.id}" aria-label="Status">${state.meta.subStatuses.map(s => `<option ${s === x.status ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select></td>
+          <td class="num">${x.submitted_on ? esc(fmtDate(x.submitted_on.slice(0, 10))) : '<span class="m">—</span>'}</td></tr>`;
+      }).join('') || `<tr><td colspan="8" class="empty">No subcontractors match these filters.</td></tr>`;
+      $('#stbody').querySelectorAll('tr[data-id]').forEach(tr => tr.addEventListener('click', e => { if (!['SELECT', 'A'].includes(e.target.tagName)) openSub(+tr.dataset.id); }));
+      $('#stbody').querySelectorAll('select[data-status]').forEach(s => s.addEventListener('change', async () => {
+        const patch = { status: s.value }; if (s.value === 'Invited') patch.invited_on = todayNY();
+        await saveSub(+s.dataset.status, patch); toast('Status saved'); draw(); }));
+    };
+    $('#sq').addEventListener('input', e => { f.q = e.target.value; draw(); });
+    $('#sstatus').addEventListener('change', e => { f.status = e.target.value; draw(); });
+    $('#strade').addEventListener('change', e => { f.trade = e.target.value; draw(); });
+    $('#sflag').addEventListener('change', e => { f.flag = e.target.value; draw(); });
+    $('#addSub').addEventListener('click', () => openSub(null));
+    draw();
+  }
+  async function saveSub(id, patch) {
+    const updated = await api(`/api/subs/${id}`, { method: 'PATCH', body: patch });
+    const i = state.subs.findIndex(x => x.id === id); if (i >= 0) state.subs[i] = updated;
+  }
+  function inviteText(x) {
+    const hi = x.contact_name ? `Hello ${x.contact_name.split(' ')[0]},` : 'Hello,';
+    return `${hi}\n\nPrime Group Solutions is adding insured trade partners for work in NYC and Westchester. If you'd like to work with us, please fill out our subcontractor application:\n${state.meta.formUrl}\n\nIt covers your company, trades and insurance. We'll be in touch after we review it.\n\nThank you,\nPrime Group Solutions`;
+  }
+  function docsText(x) {
+    const hi = x.contact_name ? `Hello ${x.contact_name.split(' ')[0]},` : 'Hello,';
+    const need = [];
+    if (!x.gl_coi_expires) need.push('a current general liability certificate of insurance');
+    if (!x.wc_coi_expires) need.push("a current workers' compensation certificate (or your exemption)");
+    if (x.w9_on_file !== 'Yes') need.push('a signed W-9');
+    const list = need.length ? need.map(n => '- ' + n).join('\n') : '- updated certificates of insurance';
+    return `${hi}\n\nThank you for applying to work with Prime Group Solutions. To finish your review, please send:\n${list}\n\nThank you,\nPrime Group Solutions`;
+  }
+  function openSub(id) {
+    const x = id ? state.subs.find(s => s.id === id) : { status: 'Prospect', source: 'Added by office' };
+    const field = (k, label, type = 'text', full = false) => `<label class="${full ? 'full' : ''}">${label}${type === 'textarea' ? `<textarea name="${k}">${esc(x[k])}</textarea>` : `<input type="${type}" name="${k}" value="${esc(x[k])}">`}</label>`;
+    const sel = (k, label, opts) => `<label>${label}<select name="${k}">${opts.map(o => `<option ${o === (x[k] || '') ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select></label>`;
+    const applied = !!x.submitted_on;
+    const iss = subIssues(x);
+    const msg = !id ? '' : applied ? (iss.length ? docsText(x) : '') : inviteText(x);
+    const msgLabel = applied ? 'Document request' : 'Invitation to apply';
+    const web = safeUrl(x.website);
+    openDrawer(id ? x.company : 'Add a prospect', `
+      ${id ? `<dl class="facts">
+        <dt>Contact</dt><dd>${esc(x.contact_name) || '—'}${x.email ? ` · <a href="mailto:${esc(x.email)}">${esc(x.email)}</a>` : ''}${x.phone ? ' · ' + esc(x.phone) : ''}</dd>
+        ${web ? `<dt>Website</dt><dd><a href="${esc(web)}" target="_blank" rel="noopener">${esc(web.replace(/^https?:\/\/(www\.)?/, ''))}</a></dd>` : ''}
+        <dt>Trades</dt><dd>${esc(splitList(x.trades).join(', ')) || '—'}</dd>
+        <dt>Service area</dt><dd>${esc(splitList(x.service_area).join(', ')) || '—'}</dd>
+        ${applied ? `<dt>Applied</dt><dd>${esc(x.submitted_on)} · website form</dd>
+        <dt>Crew · years</dt><dd>${esc(x.crew_size) || '—'} · ${esc(x.years_in_business) || '—'} years</dd>
+        <dt>They told us</dt><dd>General liability: ${esc(x.gl_answer) || '—'}<br>Workers' comp: ${esc(x.wc_answer) || '—'}<br>Licensed: ${esc(x.licensed_answer) || '—'} · References: ${esc(x.references_answer) || '—'}<br>Language: ${esc(x.language) || '—'}</dd>
+        <dt>Their message</dt><dd>${esc(x.applicant_message) || '—'}</dd>` : `<dt>Source</dt><dd>${esc(x.source) || '—'}</dd>${x.invited_on ? `<dt>Invited</dt><dd>${esc(fmtDate(x.invited_on))}</dd>` : ''}`}
+        <dt>Open items</dt><dd>${applied ? (iss.length ? esc(iss.join(', ')) : 'None. Paperwork complete.') : 'Has not applied yet.'}</dd>
+      </dl>
+      ${msg ? `<div class="card msg"><h3>${msgLabel}</h3><textarea id="msgText" rows="9">${esc(msg)}</textarea>
+        <div class="actions" style="justify-content:flex-start">
+          <button type="button" class="btn small" id="copyMsg">Copy text</button>
+          ${x.email ? `<a class="btn small" id="mailMsg" href="#">Open in email</a>` : ''}
+          ${!applied && x.status !== 'Invited' ? '<button type="button" class="btn small" id="markInvited">Mark invited</button>' : ''}
+          ${applied && x.status !== 'Docs requested' ? '<button type="button" class="btn small" id="markDocs">Mark documents requested</button>' : ''}
+        </div><p class="m" style="margin:6px 0 0">Nothing is sent from this app. Open in email starts a message you review and send yourself.</p></div>` : ''}` : ''}
+      <form class="form" id="subForm">
+        ${field('company', 'Company', 'text', true)}
+        ${field('contact_name', 'Contact name')}${field('phone', 'Phone', 'tel')}
+        ${field('email', 'Email', 'email')}${field('website', 'Website', 'url')}
+        ${field('trades', 'Trades (comma separated)')}${field('service_area', 'Service area')}
+        ${sel('status', 'Status', state.meta.subStatuses)}${sel('rating', 'Rating', ['', 'A – first call', 'B – good', 'C – backup only'])}
+        ${id && applied ? `${field('gl_coi_expires', 'GL certificate expires', 'date')}${field('wc_coi_expires', "Workers' comp certificate expires", 'date')}
+        ${sel('w9_on_file', 'W-9 on file', ['', 'Yes', 'No'])}${sel('agreement_signed', 'Sub agreement signed', ['', 'Yes', 'No'])}` : ''}
+        ${field('next_follow_up', 'Next follow-up', 'date')}${field('invited_on', 'Invited on', 'date')}
+        ${field('notes', 'Office notes', 'textarea', true)}
+        <div class="actions"><button type="button" class="btn ghost" id="subCancel">Cancel</button><button class="btn primary">Save</button></div>
+      </form>`);
+    $('#subCancel').addEventListener('click', closeDrawer);
+    if ($('#copyMsg')) $('#copyMsg').addEventListener('click', async () => { try { await navigator.clipboard.writeText($('#msgText').value); toast('Copied'); } catch { $('#msgText').select(); toast('Press Ctrl+C to copy'); } });
+    if ($('#mailMsg')) $('#mailMsg').addEventListener('click', e => { e.preventDefault();
+      const subj = applied ? 'Prime Group Solutions – documents to finish your review' : 'Work with Prime Group Solutions';
+      window.location.href = `mailto:${encodeURIComponent(x.email)}?subject=${encodeURIComponent(subj)}&body=${encodeURIComponent($('#msgText').value)}`; });
+    if ($('#markInvited')) $('#markInvited').addEventListener('click', async () => { await saveSub(id, { status: 'Invited', invited_on: todayNY() }); toast('Marked invited'); closeDrawer(); render(); });
+    if ($('#markDocs')) $('#markDocs').addEventListener('click', async () => { await saveSub(id, { status: 'Docs requested' }); toast('Marked documents requested'); closeDrawer(); render(); });
+    $('#subForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      const body = Object.fromEntries(new FormData(e.target));
+      try {
+        if (id) await saveSub(id, body); else { const r = await api('/api/subs', { method: 'POST', body }); if (r.result !== 'added') toast('That company is already on the list'); state.subs = await api('/api/subs'); }
+        closeDrawer(); toast('Saved'); render();
+      } catch (err) { toast(err.message); }
+    });
+  }
+
   // ---------- Runs + settings
   function renderRuns() {
     $('#main').innerHTML = `
@@ -307,7 +479,7 @@
           </form></div>
         <div class="card"><h3>Automatic searches</h3>
           <p class="m" style="margin:0 0 8px">Every weekday morning the bid finder checks public bid sites (NYS Contract Reporter, City Record, NYCHA, SCA, DASNY, SAM.gov) and your Gmail for new invites, then adds matches here.</p>
-          <p class="m" style="margin:0">Every Monday it adds new NYC and Westchester management companies to contact. Nothing is ever emailed or sent from this app.</p></div>
+          <p class="m" style="margin:0">Every Monday it adds new NYC and Westchester management companies to contact. Each morning, new applications from the website subcontractor form are added to Subcontractors, and on Wednesdays new trade contractors are added as prospects to invite. Nothing is ever emailed or sent from this app.</p></div>
       </div>`;
     $('#pwForm').addEventListener('submit', async e => {
       e.preventDefault(); const f = Object.fromEntries(new FormData(e.target));

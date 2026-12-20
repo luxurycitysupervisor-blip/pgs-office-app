@@ -30,6 +30,11 @@ CREATE TABLE IF NOT EXISTS companies (
   id INTEGER PRIMARY KEY, dedupe_key TEXT UNIQUE, name TEXT NOT NULL, region TEXT, portfolio TEXT, website TEXT, phone TEXT, email TEXT,
   address TEXT, vendor_page TEXT, contact_name TEXT, contact_title TEXT, building_types TEXT, why_fit TEXT, sources TEXT,
   status TEXT DEFAULT 'New', priority TEXT, notes TEXT, last_contacted TEXT, next_follow_up TEXT, found_date TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS subs (
+  id INTEGER PRIMARY KEY, dedupe_key TEXT UNIQUE, company TEXT NOT NULL, contact_name TEXT, email TEXT, phone TEXT, website TEXT, trades TEXT, service_area TEXT,
+  crew_size TEXT, years_in_business TEXT, gl_answer TEXT, wc_answer TEXT, licensed_answer TEXT, references_answer TEXT, language TEXT, applicant_message TEXT,
+  submitted_on TEXT, source TEXT, status TEXT DEFAULT 'New application', rating TEXT, gl_coi_expires TEXT, wc_coi_expires TEXT, w9_on_file TEXT, agreement_signed TEXT,
+  invited_on TEXT, next_follow_up TEXT, notes TEXT, found_date TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, kind TEXT, ran_at TEXT DEFAULT CURRENT_TIMESTAMP, added INTEGER, updated INTEGER, skipped INTEGER, summary TEXT);
 `);
 
@@ -39,6 +44,10 @@ const coKey = c => norm(c.name).replace(/\b(inc|llc|corp|corporation|co|company|
 
 const BID_FIELDS = ['title','agency','solicitation_id','location','trades','due_date','due_time','est_value','prevailing_wage','set_aside','summary','url','source','kind','fit','status','notes','found_date'];
 const CO_FIELDS = ['name','region','portfolio','website','phone','email','address','vendor_page','contact_name','contact_title','building_types','why_fit','sources','status','priority','notes','last_contacted','next_follow_up','found_date'];
+const SUB_APPLICANT_FIELDS = ['company','contact_name','email','phone','website','trades','service_area','crew_size','years_in_business','gl_answer','wc_answer','licensed_answer','references_answer','language','applicant_message','submitted_on'];
+const SUB_FIELDS = [...SUB_APPLICANT_FIELDS, 'source','status','rating','gl_coi_expires','wc_coi_expires','w9_on_file','agreement_signed','invited_on','next_follow_up','notes','found_date'];
+const SUB_STATUSES = ['Prospect','Invited','New application','Reviewing','Docs requested','Approved','On hold','Not approved'];
+const subKey = c => { const e = String(c.email || '').trim().toLowerCase(); return e ? 'e:' + e : 'c:' + coKey({ name: c.company }); };
 const BID_STATUSES = ['New','Reviewing','Bidding','Submitted','Won','Lost','Pass'];
 const CO_STATUSES = ['New','To contact','Contacted','Follow up','Meeting set','Approved vendor','Not interested'];
 
@@ -75,6 +84,28 @@ function insertCompany(c) {
     return 'updated';
   }
   db.prepare(`INSERT INTO companies (dedupe_key, ${CO_FIELDS.join(',')}) VALUES (@dedupe_key, ${CO_FIELDS.map(f => '@' + f).join(',')})`).run({ ...row, dedupe_key: key });
+  return 'added';
+}
+
+function insertSub(c) {
+  const row = {}; SUB_FIELDS.forEach(f => row[f] = clean(c[f]));
+  if (!row.company) return 'skipped';
+  const applied = !!row.submitted_on;
+  if (!SUB_STATUSES.includes(row.status)) row.status = applied ? 'New application' : 'Prospect';
+  row.found_date = row.found_date || new Date().toISOString().slice(0, 10);
+  const key = subKey(row);
+  const byName = 'c:' + coKey({ name: row.company });
+  const existing = db.prepare('SELECT id, status, submitted_on FROM subs WHERE dedupe_key = ? OR dedupe_key = ? OR (? != \'\' AND lower(email) = ?)').get(key, byName, row.email.toLowerCase(), row.email.toLowerCase());
+  if (existing) {
+    // refresh what the applicant told us; keep the office's review fields
+    const sets = SUB_APPLICANT_FIELDS.map(f => `${f} = COALESCE(NULLIF(?, ''), ${f})`);
+    const vals = SUB_APPLICANT_FIELDS.map(f => row[f]);
+    let extra = '';
+    if (applied && ['Prospect', 'Invited'].includes(existing.status)) extra = ", status = 'New application'";
+    db.prepare(`UPDATE subs SET ${sets.join(', ')}${extra}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(...vals, existing.id);
+    return (applied && !existing.submitted_on) ? 'added' : 'updated';
+  }
+  db.prepare(`INSERT INTO subs (dedupe_key, ${SUB_FIELDS.join(',')}) VALUES (@dedupe_key, ${SUB_FIELDS.map(f => '@' + f).join(',')})`).run({ ...row, dedupe_key: key });
   return 'added';
 }
 
@@ -176,19 +207,34 @@ app.patch('/api/companies/:id', requireAuth, (req, res) => {
   res.json(db.prepare('SELECT * FROM companies WHERE id = ?').get(req.params.id));
 });
 
+// Subcontractors
+app.get('/api/subs', requireAuth, (req, res) => res.json(db.prepare(`SELECT * FROM subs ORDER BY CASE status WHEN 'New application' THEN 0 WHEN 'Reviewing' THEN 1 WHEN 'Docs requested' THEN 2 WHEN 'Approved' THEN 3 WHEN 'Invited' THEN 4 WHEN 'Prospect' THEN 5 ELSE 6 END, submitted_on DESC, company`).all()));
+app.post('/api/subs', requireAuth, (req, res) => res.json({ result: insertSub({ ...req.body, source: req.body.source || 'Added by office' }) }));
+app.patch('/api/subs/:id', requireAuth, (req, res) => {
+  const sets = [], vals = [];
+  for (const f of SUB_FIELDS) if (f in req.body) {
+    if (f === 'status' && !SUB_STATUSES.includes(req.body[f])) continue;
+    sets.push(`${f} = ?`); vals.push(clean(req.body[f]));
+  }
+  if (!sets.length) return res.status(400).json({ error: 'Nothing to change.' });
+  db.prepare(`UPDATE subs SET ${sets.join(', ')}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(...vals, req.params.id);
+  res.json(db.prepare('SELECT * FROM subs WHERE id = ?').get(req.params.id));
+});
+
 app.get('/api/runs', requireAuth, (req, res) => res.json(db.prepare('SELECT * FROM runs ORDER BY id DESC LIMIT 50').all()));
-app.get('/api/meta', requireAuth, (req, res) => res.json({ bidStatuses: BID_STATUSES, companyStatuses: CO_STATUSES }));
+app.get('/api/meta', requireAuth, (req, res) => res.json({ bidStatuses: BID_STATUSES, companyStatuses: CO_STATUSES, subStatuses: SUB_STATUSES, formUrl: 'https://www.primegroupsolution.com/subcontractors' }));
 
 function toCsv(rows, fields) {
   const esc = v => { let s = String(v ?? ''); if (/^[=+\-@]/.test(s)) s = "'" + s; return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
   return [fields.join(','), ...rows.map(r => fields.map(f => esc(r[f])).join(','))].join('\n');
 }
 app.get('/api/export/:what.csv', requireAuth, (req, res) => {
-  const isBids = req.params.what === 'bids';
-  const rows = db.prepare(`SELECT * FROM ${isBids ? 'bids' : 'companies'}`).all();
+  const map = { bids: ['bids', BID_FIELDS, 'bids'], companies: ['companies', CO_FIELDS, 'management-companies'], subs: ['subs', SUB_FIELDS, 'subcontractors'] };
+  const m = map[req.params.what]; if (!m) return res.status(404).end();
+  const rows = db.prepare(`SELECT * FROM ${m[0]}`).all();
   res.setHeader('Content-Type', 'text/csv');
-  res.setHeader('Content-Disposition', `attachment; filename="pgs-${isBids ? 'bids' : 'management-companies'}.csv"`);
-  res.send(toCsv(rows, isBids ? BID_FIELDS : CO_FIELDS));
+  res.setHeader('Content-Disposition', `attachment; filename="pgs-${m[2]}.csv"`);
+  res.send(toCsv(rows, m[1]));
 });
 
 // Daily finder posts new results here
@@ -201,9 +247,10 @@ app.post('/api/ingest', (req, res) => {
   const tx = db.transaction(() => {
     for (const b of (req.body.bids || [])) counts[insertBid(b)]++;
     for (const c of (req.body.companies || [])) counts[insertCompany(c)]++;
+    for (const c of (req.body.subs || [])) counts[insertSub(c)]++;
   });
   tx();
-  db.prepare('INSERT INTO runs (kind, added, updated, skipped, summary) VALUES (?,?,?,?,?)')
+  if (!(req.body.quiet && counts.added === 0)) db.prepare('INSERT INTO runs (kind, added, updated, skipped, summary) VALUES (?,?,?,?,?)')
     .run(clean(req.body.kind || 'Daily search'), counts.added, counts.updated, counts.skipped, clean(req.body.summary || ''));
   res.json(counts);
 });
@@ -214,6 +261,7 @@ app.get('/api/ingest/known', (req, res) => {
   res.json({
     bids: db.prepare('SELECT title, agency, solicitation_id, due_date, status FROM bids').all(),
     companies: db.prepare('SELECT name FROM companies').all().map(r => r.name),
+    subs: db.prepare('SELECT company, email, status, submitted_on FROM subs').all(),
   });
 });
 

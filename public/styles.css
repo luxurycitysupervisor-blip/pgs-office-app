@@ -118,3 +118,14 @@ table.cos th:nth-child(4){min-width:220px}
   table.cos th:first-child{min-width:0}
   .toolbar input[type=search]{max-width:none}
 }
+table.subs th:first-child{min-width:240px}
+table.subs th:nth-child(6){min-width:180px}
+.card.msg{margin:0 0 16px;padding:14px}
+.card.msg textarea{width:100%;font:inherit;font-size:13px}
+.kpis{grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}
+@media(max-width:700px){
+  .kpis{grid-template-columns:1fr 1fr;gap:8px}
+  .kpi{padding:10px 12px}
+  .kpi .value{font-size:22px}
+  .kpi .hint{font-size:12px}
+}
