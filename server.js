@@ -66,6 +66,10 @@ const CO_STATUSES = ['New','To contact','Contacted','Vendor application sent','F
 const clean = (v) => v == null ? '' : (Array.isArray(v) ? JSON.stringify(v) : String(v)).slice(0, 4000);
 
 function insertBid(b) {
+  // the finder may send "scope" and "value"; store them as summary and est_value
+  b = { ...b };
+  if (!b.summary && b.scope) b.summary = b.scope;
+  if (!b.est_value && b.value) b.est_value = b.value;
   const row = {}; BID_FIELDS.forEach(f => row[f] = clean(b[f]));
   if (!row.title) return 'skipped';
   if (!BID_STATUSES.includes(row.status)) row.status = 'New';
@@ -78,8 +82,9 @@ function insertBid(b) {
     if (row.origin === 'Email' && existing.origin !== 'Email') db.prepare(`UPDATE bids SET origin = 'Email' WHERE id = ?`).run(existing.id);
     // refresh public facts only; never overwrite the office's status or notes
     db.prepare(`UPDATE bids SET due_date = COALESCE(NULLIF(?, ''), due_date), due_time = COALESCE(NULLIF(?, ''), due_time),
-      url = COALESCE(NULLIF(url, ''), ?), est_value = COALESCE(NULLIF(est_value, ''), ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
-      .run(row.due_date, row.due_time, row.url, row.est_value, existing.id);
+      url = COALESCE(NULLIF(url, ''), ?), est_value = COALESCE(NULLIF(est_value, ''), ?), summary = COALESCE(NULLIF(summary, ''), ?),
+      prevailing_wage = COALESCE(NULLIF(?, ''), prevailing_wage), updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
+      .run(row.due_date, row.due_time, row.url, row.est_value, row.summary, row.prevailing_wage, existing.id);
     return 'updated';
   }
   db.prepare(`INSERT INTO bids (dedupe_key, ${BID_FIELDS.join(',')}) VALUES (@dedupe_key, ${BID_FIELDS.map(f => '@' + f).join(',')})`).run({ ...row, dedupe_key: key });
@@ -357,7 +362,7 @@ app.get('/api/ingest/known', (req, res) => {
   const tok = (req.headers.authorization || '').replace(/^Bearer /, '');
   if (!INGEST_TOKEN || tok !== INGEST_TOKEN) return res.status(401).json({ error: 'unauthorized' });
   res.json({
-    bids: db.prepare('SELECT title, agency, solicitation_id, due_date, status, origin FROM bids').all(),
+    bids: db.prepare("SELECT title, agency, solicitation_id, due_date, status, origin, (summary <> '') AS has_summary FROM bids").all(),
     companies: db.prepare('SELECT name FROM companies').all().map(r => r.name),
     subs: db.prepare('SELECT company, email, status, submitted_on FROM subs').all(),
   });
